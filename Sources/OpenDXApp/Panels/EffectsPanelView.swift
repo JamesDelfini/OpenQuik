@@ -79,12 +79,7 @@ struct EffectsPanelView: View {
                 }
             }
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 
     private func effectTile(for effect: EffectID) -> some View {
@@ -159,12 +154,7 @@ struct EffectsPanelView: View {
                 Spacer(minLength: 0)
             }
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 
     private var speedCard: some View {
@@ -183,12 +173,7 @@ struct EffectsPanelView: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 
     private func colorPickerBlock(

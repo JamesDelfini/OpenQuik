@@ -29,7 +29,7 @@ final class ScreenCaptureKitAdapter: NSObject, ScreenCaptureAdapter, SCStreamOut
     private var pendingRefreshTask: Task<Void, Never>?
 
     private let sampleQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.ScreenCaptureSamples",
+        label: "\(AppBranding.bundleIdentifier).ScreenCaptureSamples",
         qos: .userInteractive
     )
     private var screenParamsObserver: NSObjectProtocol?

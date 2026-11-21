@@ -738,4 +738,100 @@ struct LifecycleTests {
         let sum = lastFrame.dropLast().reduce(UInt32(0)) { $0 &+ UInt32($1) }
         #expect(lastFrame.last == UInt8(sum & 0xFF))
     }
+
+    @Test("Sleep while in non-music Hardware mode sends black frame and wake re-sends RB 0x85 [type, index] without reviving turned-off hardware light")
+    func sleepAndWakeRestoresNonMusicHardwareEffect() async throws {
+        let initial = AppSettings(
+            mode: .staticColor,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            power: true,
+            autoOffOnSleep: true,
+            hasLaunchedBefore: true
+        )
+        let harness = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(initial)
+        )
+        let session = harness.makeSession()
+        _ = await session.startLifecycle()
+        #expect(session.connectionState == .connected(Self.sampleSerialDevice))
+
+        // Enter non-music hardware mode with type=2, index=7
+        await session.sendHardwareEffect(type: 2, index: 7)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.hardwareState.effectType == 2)
+        #expect(session.hardwareState.effectIndex == 7)
+        #expect(session.hardwareState.previousMode == .staticColor)
+
+        // Sleep -> sends all-black frame; duplicate sleep is ignored
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.screensDidSleep)
+        await Self.settle { session.isSystemAsleep && !harness.transport.sentSerialFrames.isEmpty }
+        harness.lifecycle.emit(.systemWillSleep)
+        for _ in 0..<15 { await Task.yield() }
+
+        #expect(session.isSystemAsleep == true)
+        #expect(harness.transport.sentSerialFrames.count == 1)
+        let blackFrame = try #require(harness.transport.sentSerialFrames.first)
+        #expect(Array(blackFrame[6..<(blackFrame.count - 1)]) == [1, 0, 0, 0, 4])
+
+        // Wake -> re-sends RB 0x85 [2, 7] to resume onboard hardware effect
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.systemDidWake)
+        await Self.settle {
+            !session.isSystemAsleep && harness.transport.sentSerialFrames.contains { frame in
+                frame.count == 8 && frame[0] == 0x52 && frame[1] == 0x42 && frame[4] == 0x85
+            }
+        }
+
+        #expect(session.isSystemAsleep == false)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.hardwareState.effectType == 2)
+        #expect(session.hardwareState.effectIndex == 7)
+        #expect(session.hardwareState.previousMode == .staticColor)
+        let restoredFrame = try #require(harness.transport.sentSerialFrames.last)
+        #expect(restoredFrame.count == 8)
+        #expect(Array(restoredFrame[0..<3]) == [0x52, 0x42, 0x08])
+        #expect(Array(restoredFrame[4..<7]) == [0x85, 0x02, 0x07])
+        let restoredSum = restoredFrame.dropLast().reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        #expect(restoredFrame.last == UInt8(restoredSum & 0xFF))
+
+        // USB hub drops during a second sleep -> wake reconnects and still re-sends RB 0x85 [2, 7]
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.screensDidSleep)
+        await Self.settle { session.isSystemAsleep && !harness.transport.sentSerialFrames.isEmpty }
+        harness.transport.emit(.disconnected(deviceID: Self.sampleSerialDevice.id, errorDescription: "USB suspended"))
+        await Self.settle { session.connectionState == .disconnected }
+
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.systemDidWake)
+        await Self.settle {
+            !session.isSystemAsleep
+                && session.connectionState == .connected(Self.sampleSerialDevice)
+                && harness.transport.sentSerialFrames.contains { frame in
+                    frame.count == 8 && frame[0] == 0x52 && frame[1] == 0x42 && frame[4] == 0x85 && frame[5] == 2 && frame[6] == 7
+                }
+        }
+        #expect(harness.transport.sentSerialFrames.contains { frame in
+            frame.count == 8 && frame[0] == 0x52 && frame[1] == 0x42 && frame[4] == 0x85 && frame[5] == 2 && frame[6] == 7
+        })
+
+        // If user explicitly sent Hardware Turn Off (0x97) before sleep, wake must NOT send RB 0x85
+        await session.turnOffHardwareLight()
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.screensDidSleep)
+        await Self.settle { session.isSystemAsleep && !harness.transport.sentSerialFrames.isEmpty }
+
+        harness.transport.clearSent()
+        harness.lifecycle.emit(.systemDidWake)
+        await Self.settle { !session.isSystemAsleep }
+        for _ in 0..<20 { await Task.yield() }
+
+        let sentAny0x85AfterTurnOff = harness.transport.sentSerialFrames.contains { frame in
+            frame.count >= 5 && frame[0] == 0x52 && frame[1] == 0x42 && frame[4] == 0x85
+        }
+        #expect(sentAny0x85AfterTurnOff == false)
+    }
 }

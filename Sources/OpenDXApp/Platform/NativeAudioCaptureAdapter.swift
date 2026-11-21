@@ -20,11 +20,11 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
     }
 
     private let stateQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.audio.state",
+        label: "\(AppBranding.bundleIdentifier).audio.state",
         qos: .userInitiated
     )
     private let ioQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.audio.io",
+        label: "\(AppBranding.bundleIdentifier).audio.io",
         qos: .userInteractive
     )
 

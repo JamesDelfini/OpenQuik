@@ -1,5 +1,10 @@
 import Foundation
 
+internal struct HardwareEffectSnapshot: Equatable {
+    let type: Int
+    let index: Int
+}
+
 internal struct PreSleepSnapshot: Equatable {
     let power: Bool
     let mode: LightingMode
@@ -7,6 +12,7 @@ internal struct PreSleepSnapshot: Equatable {
     let musicWasControllerMicActive: Bool
     let musicSource: MusicSource
     let screenWasCaptureRunning: Bool
+    let hardwareEffect: HardwareEffectSnapshot?
 }
 
 extension OpenDXSession {
@@ -191,13 +197,28 @@ extension OpenDXSession {
         // so the initial pre-sleep snapshot is never overwritten after captures have already stopped.
         guard !isSystemAsleep else { return }
 
+        let hardwareEffect: HardwareEffectSnapshot?
+        if settings.mode == .hardware
+            && !isMusicCaptureRunning
+            && !musicSyncStatus.isControllerMicActive
+            && !settings.hardwareMusicSyncActive
+            && !isHardwareLightTurnedOff {
+            hardwareEffect = HardwareEffectSnapshot(
+                type: hardwareState.effectType,
+                index: hardwareState.effectIndex
+            )
+        } else {
+            hardwareEffect = nil
+        }
+
         preSleepSnapshot = PreSleepSnapshot(
             power: settings.power,
             mode: settings.mode,
             musicWasCaptureRunning: isMusicCaptureRunning,
             musicWasControllerMicActive: musicSyncStatus.isControllerMicActive,
             musicSource: settings.musicSrc,
-            screenWasCaptureRunning: isScreenCaptureRunning
+            screenWasCaptureRunning: isScreenCaptureRunning,
+            hardwareEffect: hardwareEffect
         )
         isSystemAsleep = true
         previewColors = Array(repeating: .black, count: settings.clampedLEDCount)
@@ -262,6 +283,16 @@ extension OpenDXSession {
                 await autoResumeMusicSync()
             } else if snapshot.screenWasCaptureRunning {
                 await startScreenSync(requireExistingPermission: true)
+            } else if let hwEffect = snapshot.hardwareEffect, snapshot.power {
+                hardwareState.effectType = hwEffect.type
+                hardwareState.effectIndex = hwEffect.index
+                isHardwareLightTurnedOff = false
+                if connectionState.isConnected {
+                    pendingHardwareEffectRestore = nil
+                    await sendRestoredHardwareEffect(hwEffect)
+                } else {
+                    pendingHardwareEffectRestore = hwEffect
+                }
             }
         } else {
             invalidateFrameCache()
@@ -271,41 +302,20 @@ extension OpenDXSession {
     }
 
     internal func sendAllBlackFrame(to device: USBDeviceDescriptor) async {
-        let n = settings.clampedLEDCount
-        let blackRGB = [UInt8](repeating: 0, count: n * 3)
-        let groups = WireProtocol.toGroups(rgb: blackRGB, ledCount: n)
-        let frames: [[UInt8]]
-        let interFrameDelayMs: Int
-        switch settings.transport {
-        case .sc:
-            frames = [WireProtocol.scFrame(groups: groups, seq: sequence.next())]
-            interFrameDelayMs = 0
-        case .rb:
-            frames = WireProtocol.rbSectionLEDFrames(groups: groups, sequence: &sequence)
-            interFrameDelayMs = WireProtocol.rbChunkDelayMilliseconds
-        }
-
-        var waitedMs = 0
-        while isWriteInFlight && waitedMs < 100 {
-            await environment.clock.sleep(milliseconds: 5)
-            waitedMs += 5
-        }
-
-        guard connectionState.connectedDevice?.id == device.id else { return }
-        previewColors = Array(repeating: .black, count: n)
-        invalidateFrameCache()
-        isWriteInFlight = true
-        defer { isWriteInFlight = false }
-
-        for (idx, frame) in frames.enumerated() {
+        let capturedGeneration = connectionGeneration
+        await withSerializedWireWrite {
+            guard connectionGeneration == capturedGeneration,
+                  connectionState.connectedDevice?.id == device.id else {
+                return
+            }
+            let n = settings.clampedLEDCount
+            let blackRGB = [UInt8](repeating: 0, count: n * 3)
+            previewColors = Array(repeating: .black, count: n)
+            invalidateFrameCache()
             do {
-                try await sendWireFrame(frame, to: device)
+                _ = try await encodeAndSendLEDFrames(wireRGB: blackRGB, ledCount: n, to: device)
             } catch {
                 appendDebugLog("Lifecycle off-frame write failed: \(error.localizedDescription)")
-                break
-            }
-            if interFrameDelayMs > 0 && idx + 1 < frames.count {
-                await environment.clock.sleep(milliseconds: interFrameDelayMs)
             }
         }
     }
@@ -350,6 +360,25 @@ extension OpenDXSession {
 
         if isMusicCaptureRunning && settings.musicSrc == .pcdevice && settings.mode == .hardware {
             await sendControllerMusicEffect(index: settings.devMusicIdx)
+            return
+        }
+
+        if let pendingEffect = pendingHardwareEffectRestore, settings.mode == .hardware {
+            pendingHardwareEffectRestore = nil
+            await sendRestoredHardwareEffect(pendingEffect)
+        }
+    }
+
+    private func sendRestoredHardwareEffect(_ effect: HardwareEffectSnapshot) async {
+        let clampedType = UInt8(max(0, min(255, effect.type)))
+        let clampedIndex = UInt8(max(0, min(255, effect.index)))
+        do {
+            try await sendRawRBCommand(
+                action: .setLedEffect,
+                payload: [clampedType, clampedIndex]
+            )
+        } catch {
+            appendDebugLog("Failed to restore hardware effect on wake: \(error.localizedDescription)")
         }
     }
 

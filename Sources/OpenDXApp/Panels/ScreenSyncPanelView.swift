@@ -473,12 +473,7 @@ struct ScreenSyncPanelView: View {
                 .foregroundStyle(.white.opacity(0.9))
             content()
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 }
 

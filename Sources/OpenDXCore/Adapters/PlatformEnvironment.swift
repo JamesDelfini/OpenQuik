@@ -55,6 +55,7 @@ public protocol SettingsStore: Sendable {
 
 public protocol ClockAdapter: Sendable {
     var now: TimeInterval { get }
+    func wallClockNow() -> TimeInterval
     func sleep(milliseconds: Int) async
     func scheduleRepeating(
         intervalMilliseconds: Int,
@@ -64,6 +65,12 @@ public protocol ClockAdapter: Sendable {
         delayMilliseconds: Int,
         action: @escaping @Sendable () -> Void
     ) -> any CancellableToken
+}
+
+public extension ClockAdapter {
+    func wallClockNow() -> TimeInterval {
+        Date().timeIntervalSince1970
+    }
 }
 
 public struct PlatformEnvironment: Sendable {

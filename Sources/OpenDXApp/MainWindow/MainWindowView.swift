@@ -3,7 +3,12 @@ import OpenDXCore
 
 struct MainWindowView: View {
     let session: OpenDXSession
-    @State private var selectedSection: SidebarSection = .staticColor
+    @State private var selectedSection: SidebarSection
+
+    init(session: OpenDXSession) {
+        self.session = session
+        self._selectedSection = State(initialValue: SidebarSection.from(mode: session.settings.mode))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -54,17 +59,10 @@ struct MainWindowView: View {
         .background(Color(red: 0.10, green: 0.11, blue: 0.14))
     }
 
-    private var isConnecting: Bool {
-        if case .connecting = session.connectionState { return true }
-        return false
-    }
-
     @ViewBuilder
     private var connectionPill: some View {
         HStack(spacing: 8) {
-            Circle()
-                .fill(statusDotColor)
-                .frame(width: 8, height: 8)
+            ConnectionStatusDot(connectionState: session.connectionState)
 
             Text(connectionSummaryText)
                 .font(.caption.weight(.medium))
@@ -72,68 +70,21 @@ struct MainWindowView: View {
                 .lineLimit(1)
 
             if session.attachedDevices.count > 1 {
-                Menu {
-                    ForEach(session.attachedDevices) { device in
-                        Button {
-                            Task { try? await session.connect(to: device) }
-                        } label: {
-                            HStack {
-                                Text(device.menuLabel(among: session.attachedDevices))
-                                if session.connectionState.connectedDevice?.id == device.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                    if session.connectionState.isConnected {
-                        Divider()
-                        Button("Disconnect", role: .destructive) {
-                            Task { await session.disconnect() }
-                        }
-                    }
-                } label: {
+                DeviceSwitcherMenu(session: session) {
                     Image(systemName: "chevron.down")
                         .font(.caption2.weight(.semibold))
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 18)
-                .disabled(isConnecting)
                 .help("Switch active USB controller")
             }
 
-            Button(connectButtonTitle) {
-                Task {
-                    if session.connectionState.isConnected {
-                        await session.disconnect()
-                    } else {
-                        await session.connectPreferredDevice()
-                    }
-                }
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .disabled(isConnecting || (!session.connectionState.isConnected && session.attachedDevices.isEmpty))
+            ConnectionActionButton(session: session)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(Color.white.opacity(0.06), in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
-    }
-
-    private var connectButtonTitle: String {
-        switch session.connectionState {
-        case .connected: return "Disconnect"
-        case .connecting: return "Connecting…"
-        case .disconnected: return "Connect"
-        }
-    }
-
-    private var statusDotColor: Color {
-        switch session.connectionState {
-        case .connected: return .green
-        case .connecting: return .orange
-        case .disconnected: return .gray
-        }
     }
 
     private var connectionSummaryText: String {

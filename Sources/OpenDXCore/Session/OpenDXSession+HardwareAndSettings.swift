@@ -39,6 +39,7 @@ extension OpenDXSession {
         let clampedIndex = max(0, min(255, index ?? hardwareState.effectIndex))
         hardwareState.effectType = clampedType
         hardwareState.effectIndex = clampedIndex
+        isHardwareLightTurnedOff = false
         setMode(.hardware)
         do {
             try await sendRawRBCommand(
@@ -85,6 +86,7 @@ extension OpenDXSession {
 
     public func turnOffHardwareLight() async {
         setMode(.hardware)
+        isHardwareLightTurnedOff = true
         await sendHardwareRBCommand(action: .turnOffLight, payload: [], label: "hardware turn off")
     }
 
