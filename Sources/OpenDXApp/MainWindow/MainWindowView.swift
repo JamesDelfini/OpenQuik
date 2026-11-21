@@ -207,17 +207,9 @@ struct MainWindowView: View {
         case .staticColor:
             StaticColorPanelView(session: session)
         case .gradient:
-            PlaceholderPanelView(
-                title: "Gradient",
-                systemImage: "rectangle.fill.on.rectangle.angled.fill",
-                description: "2-color and 3-color flowing gradients will appear here."
-            )
+            GradientPanelView(session: session)
         case .effects:
-            PlaceholderPanelView(
-                title: "Effects",
-                systemImage: "sparkles",
-                description: "All 17 OpenDX software lighting effects will appear here."
-            )
+            EffectsPanelView(session: session)
         case .music:
             PlaceholderPanelView(
                 title: "Music Sync",
