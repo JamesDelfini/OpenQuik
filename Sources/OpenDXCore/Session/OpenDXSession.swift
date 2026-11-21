@@ -11,10 +11,13 @@ public final class OpenDXSession {
     public private(set) var deviceInfo: DeviceInfo?
     public private(set) var previewColors: [LEDColor]
     public private(set) var stats = TelemetryStats()
-    public private(set) var debugLog: [DebugLogEntry] = []
-    public private(set) var statusMessage: String?
+    public internal(set) var debugLog: [DebugLogEntry] = []
+    public internal(set) var statusMessage: String?
     public private(set) var isMusicCaptureRunning: Bool = false
     public private(set) var isScreenCaptureRunning: Bool = false
+    public internal(set) var hardwareState = HardwareModeState()
+    public internal(set) var isReadingDeviceInfo: Bool = false
+    public internal(set) var deviceInfoStatus: String?
 
     private let environment: PlatformEnvironment
     private let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
@@ -328,6 +331,9 @@ public final class OpenDXSession {
     }
 
     public func setMode(_ mode: LightingMode) {
+        if mode == .hardware && settings.mode != .hardware {
+            hardwareState.previousMode = settings.mode
+        }
         settings.mode = mode
         invalidateFrameCache()
         scheduleSettingsSave()

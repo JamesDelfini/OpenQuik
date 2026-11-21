@@ -231,17 +231,9 @@ struct MainWindowView: View {
                 description: "ScreenCaptureKit ambilight and perimeter LED layout editor will appear here."
             )
         case .hardware:
-            PlaceholderPanelView(
-                title: "Hardware Modes",
-                systemImage: "cpu",
-                description: "Direct controller onboard effects and hardware tuning will appear here."
-            )
+            HardwarePanelView(session: session)
         case .settings:
-            PlaceholderPanelView(
-                title: "Settings & Diagnostics",
-                systemImage: "gearshape",
-                description: "Global strip settings, macOS lifecycle options, and protocol debug log will appear here."
-            )
+            SettingsPanelView(session: session)
         }
     }
 }
