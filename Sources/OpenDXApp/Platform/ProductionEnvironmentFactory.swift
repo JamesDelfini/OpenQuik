@@ -6,7 +6,7 @@ enum ProductionEnvironmentFactory {
         PlatformEnvironment(
             controllerTransport: PlaceholderControllerTransportAdapter(),
             audioCapture: PlaceholderAudioCaptureAdapter(),
-            screenCapture: PlaceholderScreenCaptureAdapter(),
+            screenCapture: ScreenCaptureKitAdapter(),
             systemLifecycle: PlaceholderSystemLifecycleAdapter(),
             settingsStore: UserDefaultsSettingsStore(),
             clock: SystemClockAdapter()

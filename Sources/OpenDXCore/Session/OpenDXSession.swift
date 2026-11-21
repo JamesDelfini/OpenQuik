@@ -12,11 +12,12 @@ public final class OpenDXSession {
     public private(set) var previewColors: [LEDColor]
     public private(set) var stats = TelemetryStats()
     public private(set) var debugLog: [DebugLogEntry] = []
-    public private(set) var statusMessage: String?
+    public internal(set) var statusMessage: String?
     public private(set) var isMusicCaptureRunning: Bool = false
-    public private(set) var isScreenCaptureRunning: Bool = false
+    public internal(set) var isScreenCaptureRunning: Bool = false
 
-    private let environment: PlatformEnvironment
+    internal let environment: PlatformEnvironment
+    internal let screenSyncState = ScreenSyncState()
     private let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
     private var sequence = SequenceGenerator()
     private var renderers: [LightingMode: any ModeRenderer] = [
@@ -98,6 +99,8 @@ public final class OpenDXSession {
                 }
             }
         }
+
+        configureScreenSync()
     }
 
     private nonisolated static func appendRX(_ bytes: [UInt8], to lock: OSAllocatedUnfairLock<[UInt8]>) {
@@ -109,12 +112,12 @@ public final class OpenDXSession {
         }
     }
 
-    private func invalidateFrameCache() {
+    internal func invalidateFrameCache() {
         lastSentOutput = nil
         sendGeneration &+= 1
     }
 
-    private func scheduleSettingsSave() {
+    internal func scheduleSettingsSave() {
         saveDebounceToken?.cancel()
         let snapshot = settings
         let store = environment.settingsStore
@@ -412,17 +415,6 @@ public final class OpenDXSession {
     public func stopMusicSync() async {
         await environment.audioCapture.stopCapture()
         isMusicCaptureRunning = false
-    }
-
-    public func startScreenSync() async {
-        settings.mode = .screen
-        isScreenCaptureRunning = true
-        scheduleSettingsSave()
-    }
-
-    public func stopScreenSync() async {
-        await environment.screenCapture.stopCapture()
-        isScreenCaptureRunning = false
     }
 
     public func triggerOrientationTest(duration: TimeInterval = 3.0) {

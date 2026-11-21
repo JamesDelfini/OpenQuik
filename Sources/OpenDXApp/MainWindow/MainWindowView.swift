@@ -225,11 +225,7 @@ struct MainWindowView: View {
                 description: "Native macOS Core Audio Process Tap & microphone music sync will appear here."
             )
         case .screenSync:
-            PlaceholderPanelView(
-                title: "Screen Sync",
-                systemImage: "display",
-                description: "ScreenCaptureKit ambilight and perimeter LED layout editor will appear here."
-            )
+            ScreenSyncPanelView(session: session)
         case .hardware:
             PlaceholderPanelView(
                 title: "Hardware Modes",

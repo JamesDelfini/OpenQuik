@@ -155,24 +155,38 @@ struct MenuBarPopoverView: View {
                 .tint(session.isMusicCaptureRunning ? .red : .accentColor)
                 .controlSize(.small)
             } else if session.settings.mode == .screen {
-                Button {
-                    Task {
-                        if session.isScreenCaptureRunning {
-                            await session.stopScreenSync()
-                        } else {
-                            await session.startScreenSync()
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        Task {
+                            if session.isScreenCaptureRunning {
+                                await session.stopScreenSync()
+                            } else {
+                                await session.startScreenSync()
+                            }
                         }
+                    } label: {
+                        Label(
+                            session.isScreenCaptureRunning ? "Stop Screen Sync" : "Start Screen Sync",
+                            systemImage: session.isScreenCaptureRunning ? "stop.fill" : "play.fill"
+                        )
+                        .frame(maxWidth: .infinity)
                     }
-                } label: {
-                    Label(
-                        session.isScreenCaptureRunning ? "Stop Screen Sync" : "Start Screen Sync",
-                        systemImage: session.isScreenCaptureRunning ? "stop.fill" : "play.fill"
-                    )
-                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.borderedProminent)
+                    .tint(session.isScreenCaptureRunning ? .red : .accentColor)
+                    .controlSize(.small)
+
+                    if let error = session.screenSyncError {
+                        Text(error)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(2)
+                    } else if session.isScreenCaptureRunning {
+                        Text(session.screenSyncStatus)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(session.isScreenCaptureRunning ? .red : .accentColor)
-                .controlSize(.small)
             }
 
             Divider().overlay(Color.white.opacity(0.1))
