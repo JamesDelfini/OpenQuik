@@ -190,4 +190,5 @@ public enum ControllerTransportEvent: Equatable, Sendable {
     case receivedHIDInputReport([UInt8])
     case receivedSerialBytes([UInt8])
     case disconnected(deviceID: String, errorDescription: String?)
+    case diagnostic(String)
 }

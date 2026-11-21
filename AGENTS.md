@@ -1,3 +1,9 @@
+## Repo layout & verification
+
+- **Modules:** `Sources/OpenDXCore/` (session, wire protocol, renderers, DSP); `Sources/OpenDXApp/{App,MainWindow,MenuBar,Panels,Platform,Shared}/` (SwiftUI/AppKit shell & macOS adapters); `Tests/OpenDXCoreTests/` (`OpenDXSession` seam tests).
+- **Checks & packaging:** Run `./scripts/check.sh` for mechanical invariants and `swift test` (auto-handles sandbox cache flags). Run `./scripts/build-app.sh` to build/sign `dist/OpenDXRemastered.app` (pass `CODESIGN_IDENTITY="..."` or use a local Keychain Code Signing cert so macOS retains Screen/Audio TCC permissions across rebuilds).
+- **Code review:** Read `CODING_STANDARDS.md` during review for judgement rules; mechanical checks live in `scripts/check.sh`.
+
 ## Agent skills
 
 ### Issue tracker

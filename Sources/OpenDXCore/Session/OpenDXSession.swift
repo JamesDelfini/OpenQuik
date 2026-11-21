@@ -109,6 +109,10 @@ public final class OpenDXSession {
                 Task { @MainActor [weak self] in
                     await self?.handleTransportDisconnected(deviceID: deviceID, errorDescription: errorDescription)
                 }
+            case let .diagnostic(message):
+                Task { @MainActor [weak self] in
+                    self?.appendDebugLog(message)
+                }
             }
         }
 

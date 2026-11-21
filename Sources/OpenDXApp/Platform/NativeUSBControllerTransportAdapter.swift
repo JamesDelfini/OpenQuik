@@ -31,6 +31,9 @@ final class NativeUSBControllerTransportAdapter: ControllerTransportAdapter, @un
             },
             onDisconnected: { [weak self] deviceID, reason in
                 self?.handleSubtransportDisconnected(kind: .hid, deviceID: deviceID, reason: reason)
+            },
+            onDiagnostic: { [weak self] message in
+                self?.emit(.diagnostic(message))
             }
         )
 

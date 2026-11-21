@@ -601,4 +601,23 @@ struct USBConnectionTests {
         await session.renderTick()
         #expect(harness.transport.sentSerialFrames.count == 1)
     }
+
+    @Test("Transport diagnostic events surface in Debug Log when logging is enabled and stay silent when disabled")
+    func transportDiagnosticEventsSurfaceInDebugLog() async {
+        let harness = TestHarness(devices: [Self.hidDevice])
+        let session = harness.makeSession()
+
+        // Logging disabled -> ignored
+        harness.transport.emit(.diagnostic("HID opened exclusively (seized)"))
+        for _ in 0..<5 { await Task.yield() }
+        #expect(session.debugLog.isEmpty)
+
+        // Logging enabled -> recorded verbatim
+        session.setDebugLogEnabled(true)
+        harness.transport.emit(.diagnostic("HID exclusive seize failed (IOReturn(0xe00002c5)); opened shared"))
+        await Self.settle { !session.debugLog.isEmpty }
+        #expect(session.debugLog.map(\.message) == [
+            "HID exclusive seize failed (IOReturn(0xe00002c5)); opened shared"
+        ])
+    }
 }

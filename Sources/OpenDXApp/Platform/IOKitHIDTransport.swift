@@ -57,12 +57,14 @@ final class IOKitHIDTransport: @unchecked Sendable {
     }
 
     private let lock = OSAllocatedUnfairLock()
+    private let logger = Logger(subsystem: AppBranding.bundleIdentifier, category: "HID")
     private var manager: IOHIDManager?
     private var matchedByID: [String: MatchedEntry] = [:]
     private var activeConnection: ActiveConnection?
     private var onDevicesChanged: (@Sendable ([USBDeviceDescriptor]) -> Void)?
     private var onInputReport: (@Sendable ([UInt8]) -> Void)?
     private var onDisconnected: (@Sendable (String, String?) -> Void)?
+    private var onDiagnostic: (@Sendable (String) -> Void)?
 
     private let eventQueue = DispatchQueue(
         label: "\(AppBranding.bundleIdentifier).hid.events",
@@ -82,12 +84,14 @@ final class IOKitHIDTransport: @unchecked Sendable {
     func setCallbacks(
         onDevicesChanged: @escaping @Sendable ([USBDeviceDescriptor]) -> Void,
         onInputReport: @escaping @Sendable ([UInt8]) -> Void,
-        onDisconnected: @escaping @Sendable (String, String?) -> Void
+        onDisconnected: @escaping @Sendable (String, String?) -> Void,
+        onDiagnostic: (@Sendable (String) -> Void)? = nil
     ) {
         lock.withLockUnchecked {
             self.onDevicesChanged = onDevicesChanged
             self.onInputReport = onInputReport
             self.onDisconnected = onDisconnected
+            self.onDiagnostic = onDiagnostic
         }
     }
 
@@ -164,10 +168,16 @@ final class IOKitHIDTransport: @unchecked Sendable {
         // fall back cleanly to shared open if seizure is unavailable.
         let seizeResult = IOHIDDeviceOpen(hidDevice, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
         let openResult: IOReturn
+        let openDiagnostic: String
         if seizeResult == kIOReturnSuccess {
             openResult = seizeResult
+            openDiagnostic = "HID opened exclusively (seized) for \(descriptor.name)"
+            logger.info("HID opened exclusively (seized) for \(descriptor.name, privacy: .public)")
         } else {
             openResult = IOHIDDeviceOpen(hidDevice, IOOptionBits(kIOHIDOptionsTypeNone))
+            let seizeCode = Self.formatIOReturn(seizeResult)
+            openDiagnostic = "HID exclusive seize failed (\(seizeCode)); opened shared for \(descriptor.name) — close other OpenDX/HID apps if strip flickers"
+            logger.warning("HID exclusive seize failed (\(seizeCode, privacy: .public)); opened shared for \(descriptor.name, privacy: .public)")
         }
         guard openResult == kIOReturnSuccess else {
             throw USBTransportError.openFailed(
@@ -175,6 +185,8 @@ final class IOKitHIDTransport: @unchecked Sendable {
                 reason: Self.formatIOReturn(openResult)
             )
         }
+        let diagnosticCallback: (@Sendable (String) -> Void)? = lock.withLockUnchecked { onDiagnostic }
+        diagnosticCallback?(openDiagnostic)
 
         let rxBuffer = HIDInputBuffer(capacity: WireProtocol.hidReportSize)
         let closeGroup = DispatchGroup()
