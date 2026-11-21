@@ -4,11 +4,15 @@
 
 **Blocked by:** 01 (Walking skeleton — Swift package, wire protocol, Static color, menu bar popover & app bundle).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Native IOKit HID adapter matches `1A86:FE07` on vendor `usagePage 0xFF00` / `usage 1`, ignores the boot keyboard collection (`0x01`/`0x06`), sends serialized 64-byte zero-padded output reports (`reportId = 0`) with a 1 ms inter-report pause for multi-report frames, and trims incoming 64-byte input reports
-- [ ] Native IOKit/POSIX serial adapter discovers matching `1A86:FE0C` callout serial ports, opens them at 115200 baud 8N1 with DTR asserted, and streams outbound/inbound bytes cleanly without blocking the UI
-- [ ] Session auto-connects on startup preferring the user's last transport kind (`hid` or `serial`) and falling back to the other available variant, and automatically reconnects when a controller is unplugged and plugged back in
-- [ ] On connect, streaming pauses briefly to query `readDeviceInfo` (`0x82`), matching the request's sequence ID even if stale replies are queued ahead of it, updating LED count, firmware display, and `SC`/`RB` transport choice
-- [ ] Both the main window header and menu bar popover support manual Connect/Disconnect and allow switching the active controller when more than one compatible USB controller is attached
-- [ ] Automated tests through the session seam verify HID vs Serial preference and fallback, hot-plug disconnect/reconnect, multi-device switching, stale `0x82` reply filtering, and open/write error recovery
+- [x] Native IOKit HID adapter matches `1A86:FE07` on vendor `usagePage 0xFF00` / `usage 1`, ignores the boot keyboard collection (`0x01`/`0x06`), sends serialized 64-byte zero-padded output reports (`reportId = 0`) with a 1 ms inter-report pause for multi-report frames, and trims incoming 64-byte input reports
+- [x] Native IOKit/POSIX serial adapter discovers matching `1A86:FE0C` callout serial ports, opens them at 115200 baud 8N1 with DTR asserted, and streams outbound/inbound bytes cleanly without blocking the UI
+- [x] Session auto-connects on startup preferring the user's last transport kind (`hid` or `serial`) and falling back to the other available variant, and automatically reconnects when a controller is unplugged and plugged back in
+- [x] On connect, streaming pauses briefly to query `readDeviceInfo` (`0x82`), matching the request's sequence ID even if stale replies are queued ahead of it, updating LED count, firmware display, and `SC`/`RB` transport choice
+- [x] Both the main window header and menu bar popover support manual Connect/Disconnect and allow switching the active controller when more than one compatible USB controller is attached
+- [x] Automated tests through the session seam verify HID vs Serial preference and fallback, hot-plug disconnect/reconnect, multi-device switching, stale `0x82` reply filtering, and open/write error recovery
+
+## Comments
+
+- Resolved on integration branch `feat/macos-native-port` via `09224c2` (and serialized USB write gate hardened in `fb06003`). Verified with `swift test`.

@@ -1,0 +1,918 @@
+import Foundation
+import Testing
+@testable import OpenDXCore
+
+@Suite("OpenDXSession Music Sync Seam")
+@MainActor
+struct MusicSyncTests {
+    static let sampleSerialDevice = USBDeviceDescriptor(
+        id: "serial:/dev/cu.usbmodem1",
+        name: "Robobloq Serial",
+        transportKind: .serial,
+        serialPath: "/dev/cu.usbmodem1"
+    )
+
+    static let sampleHIDDevice = USBDeviceDescriptor(
+        id: "hid:0x14200000",
+        name: "Robobloq HID",
+        transportKind: .hid,
+        locationID: 0x14200000
+    )
+
+    /// Synthesizes a mono sine wave PCM chunk at the requested frequency and amplitude.
+    static func sineChunk(
+        frequencyHz: Double,
+        amplitude: Float = 0.5,
+        sampleCount: Int = 2048,
+        sampleRate: Double = 48_000.0
+    ) -> AudioPCMChunk {
+        var samples = [Float](repeating: 0, count: sampleCount)
+        let twoPiFOverSR = 2.0 * Double.pi * frequencyHz / sampleRate
+        for n in 0..<sampleCount {
+            samples[n] = amplitude * Float(sin(twoPiFOverSR * Double(n)))
+        }
+        return AudioPCMChunk(samples: samples, sampleRate: sampleRate)
+    }
+
+    static func silenceChunk(
+        sampleCount: Int = 2048,
+        sampleRate: Double = 48_000.0
+    ) -> AudioPCMChunk {
+        AudioPCMChunk(samples: [Float](repeating: 0, count: sampleCount), sampleRate: sampleRate)
+    }
+
+    static func brightnessSum(_ color: LEDColor) -> Int {
+        Int(color.r) + Int(color.g) + Int(color.b)
+    }
+
+    // MARK: - Slice 1: Mac audio (pc) + FFT DSP + Spectrum + Mirror + Color + Rainbow + Sensitivity
+
+    @Test("Starting Mac audio (pc) music sync starts system audio capture, confirms permission, and stops cleanly to black")
+    func pcMusicSyncStartAndStopLifecycle() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(12)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+
+        #expect(session.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(session.isMusicCaptureRunning == false)
+
+        await session.startMusicSync()
+
+        #expect(harness.audio.startedSources == [.systemAudio])
+        #expect(session.settings.mode == .music)
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.isMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .listening(.pc))
+        #expect(session.settings.hasConfirmedSystemAudioPermission == true)
+
+        // Feed loud bass sine wave and render -> LEDs illuminate and wire frame is sent
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        let totalLit = session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) }
+        #expect(totalLit > 0)
+        #expect(!harness.transport.sentSerialFrames.isEmpty)
+
+        // Stopping capture turns music preview black and calls adapter stopCapture
+        await session.stopMusicSync()
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(session.isMusicSyncActive == false)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(harness.audio.activeSource == nil)
+
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 12))
+    }
+
+    @Test("Spectrum style separates bass and treble across logarithmic 40 Hz–14 kHz bands and mirrors symmetrically when enabled")
+    func spectrumFrequencySeparationAndMirror() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setLEDCount(16)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+        session.setMusicRainbow(false)
+        session.setMusicColor(LEDColor(r: 0, g: 200, b: 255))
+        session.setMusicSensitivity(100)
+        session.setMusicMirror(false)
+
+        await session.startMusicSync()
+
+        // Pure 100 Hz bass tone -> lower LEDs (0..4) should light strongly, upper LEDs (11..15) dark
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        let lowHalfBass = session.previewColors[0..<5].reduce(0) { $0 + Self.brightnessSum($1) }
+        let highHalfBass = session.previewColors[11..<16].reduce(0) { $0 + Self.brightnessSum($1) }
+        #expect(lowHalfBass > 400)
+        #expect(highHalfBass == 0)
+        // Non-rainbow uses musicColor proportions (r == 0, b >= g)
+        let firstLit = try #require(session.previewColors.first(where: { Self.brightnessSum($0) > 0 }))
+        #expect(firstLit.r == 0)
+        #expect(firstLit.b >= firstLit.g)
+
+        // Restart cleanly to flush band envelopes and feed pure 6000 Hz treble tone
+        await session.stopMusicSync()
+        await session.startMusicSync()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 6000.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        let lowHalfTreble = session.previewColors[0..<5].reduce(0) { $0 + Self.brightnessSum($1) }
+        let highHalfTreble = session.previewColors[11..<16].reduce(0) { $0 + Self.brightnessSum($1) }
+        #expect(highHalfTreble > 400)
+        #expect(lowHalfTreble == 0)
+
+        // Enable mirror -> bass lights BOTH ends symmetrically (previewColors[i] == previewColors[N - 1 - i])
+        await session.stopMusicSync()
+        session.setMusicMirror(true)
+        await session.startMusicSync()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        for i in 0..<8 {
+            #expect(session.previewColors[i] == session.previewColors[15 - i])
+        }
+        // Bass ends lit, center (treble) dark
+        let endsEnergy = Self.brightnessSum(session.previewColors[0])
+            + Self.brightnessSum(session.previewColors[1])
+            + Self.brightnessSum(session.previewColors[14])
+            + Self.brightnessSum(session.previewColors[15])
+        let centerEnergy = Self.brightnessSum(session.previewColors[7])
+            + Self.brightnessSum(session.previewColors[8])
+        #expect(endsEnergy > 300)
+        #expect(centerEnergy == 0)
+    }
+
+    @Test("Music sensitivity (10–200) scales intensity monotonically and Rainbow colors replaces solid musicColor")
+    func sensitivityScalingAndRainbowToggle() async throws {
+        // Test sensitivity on a moderate-level tone below clipping
+        let makeLitEnergy: (Int) async -> Int = { sens in
+            let harness = TestHarness()
+            let session = harness.makeSession()
+            session.setLEDCount(10)
+            session.setMusicSource(.pc)
+            session.setMusicStyle(.spectrum)
+            session.setMusicMirror(false)
+            session.setMusicRainbow(false)
+            session.setMusicColor(.white)
+            session.setMusicSensitivity(sens)
+            await session.startMusicSync()
+
+            // Amplitude 0.005 (~-58 dB after Hann window) sits in the middle of [-100, -30] dB
+            // and yields a moderate band level so sens 20 < sens 100 < sens 200 without clipping.
+            harness.audio.pushPCM(Self.sineChunk(frequencyHz: 250.0, amplitude: 0.005))
+            harness.clock.advance(by: 0.033)
+            await session.renderTick()
+
+            return session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) }
+        }
+
+        let lowSensEnergy = await makeLitEnergy(20)
+        let midSensEnergy = await makeLitEnergy(100)
+        let highSensEnergy = await makeLitEnergy(200)
+
+        #expect(lowSensEnergy > 0)
+        #expect(midSensEnergy > lowSensEnergy)
+        #expect(highSensEnergy > midSensEnergy)
+
+        // Verify clamping bounds 10...200
+        let clampHarness = TestHarness()
+        let clampSession = clampHarness.makeSession()
+        clampSession.setMusicSensitivity(1)
+        #expect(clampSession.settings.sens == 10)
+        clampSession.setMusicSensitivity(500)
+        #expect(clampSession.settings.sens == 200)
+
+        // Verify rainbow mode renders multi-hue colors distinct from a pure-blue musicColor
+        let rainbowHarness = TestHarness()
+        let rainbowSession = rainbowHarness.makeSession()
+        rainbowSession.setLEDCount(12)
+        rainbowSession.setMusicSource(.pc)
+        rainbowSession.setMusicStyle(.spectrum)
+        rainbowSession.setMusicMirror(false)
+        rainbowSession.setMusicColor(LEDColor(r: 0, g: 0, b: 255))
+        rainbowSession.setMusicRainbow(true)
+        await rainbowSession.startMusicSync()
+
+        // Feed bass tone (low band index -> hue near 0 = red!)
+        rainbowHarness.audio.pushPCM(Self.sineChunk(frequencyHz: 60.0, amplitude: 0.8))
+        rainbowHarness.clock.advance(by: 0.033)
+        await rainbowSession.renderTick()
+
+        // With musicColor = pure blue, rainbow = true should produce strong red channel at low band
+        let maxRed = rainbowSession.previewColors.map(\.r).max() ?? 0
+        #expect(maxRed > 150)
+    }
+
+    // MARK: - Slice 2: Bass pulse, VU meter, Beat flash, and Energy flow styles
+
+    @Test("Bass pulse style reacts uniformly to bass, ignores treble-only at 4% v1 floor, and supports color vs rainbow")
+    func bassPulseStyleBehavior() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setLEDCount(10)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.pulse)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+        session.setMusicSensitivity(100)
+        await session.startMusicSync()
+
+        // Silence -> uniform 4% v1 parity floor: round(255 * 0.04) == 10
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor(r: 10, g: 10, b: 10), count: 10))
+
+        // Treble-only (8000 Hz, well above 30..160 Hz bass band) -> stays at 4% floor
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 8000.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor(r: 10, g: 10, b: 10), count: 10))
+
+        // 80 Hz bass tone -> uniform bright pulse across all 10 LEDs
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 80.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let pulseColor = session.previewColors[0]
+        #expect(session.previewColors == Array(repeating: pulseColor, count: 10))
+        #expect(pulseColor.r > 200 && pulseColor.g > 200 && pulseColor.b > 200)
+
+        // Rainbow mode changes hue away from pure white (not all channels equal)
+        session.setMusicRainbow(true)
+        harness.clock.advance(by: 0.5)
+        await session.renderTick()
+        let rainbowPulse = session.previewColors[0]
+        #expect(session.previewColors == Array(repeating: rainbowPulse, count: 10))
+        #expect(!(rainbowPulse.r == rainbowPulse.g && rainbowPulse.g == rainbowPulse.b))
+    }
+
+    @Test("VU meter fills proportionally, mirrors symmetrically, uses green-to-red rainbow gradient, and decays smoothly")
+    func vuMeterStyleBehavior() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setLEDCount(12)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.vu)
+        session.setMusicMirror(false)
+        session.setMusicRainbow(true)
+        session.setMusicSensitivity(100)
+        await session.startMusicSync()
+
+        // Silence -> all black
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 12))
+
+        // Loud 500 Hz tone -> fills strip, starting greenish at LED 0 ([0, 255, 60]) and redder toward LED 11 ([255, 0, 0])
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 500.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let litOnLoud = session.previewColors.filter { Self.brightnessSum($0) > 0 }.count
+        #expect(litOnLoud >= 6)
+        #expect(session.previewColors[0].g > session.previewColors[0].r)
+        if litOnLoud >= 10 {
+            let highIdx = litOnLoud - 1
+            #expect(session.previewColors[highIdx].r > session.previewColors[0].r)
+        }
+
+        // Drop to silence -> VU decays smoothly over time rather than zeroing on first silent frame
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        let litAfter50ms = session.previewColors.filter { Self.brightnessSum($0) > 0 }.count
+        #expect(litAfter50ms > 0)
+
+        // After extended silence (~1.5s across several ticks), VU has decayed significantly
+        for _ in 0..<15 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.1)
+            await session.renderTick()
+        }
+        let litAfterDecay = session.previewColors.filter { Self.brightnessSum($0) > 0 }.count
+        #expect(litAfterDecay < litOnLoud)
+
+        // Mirrored VU with solid musicColor fills symmetrically from both ends
+        await session.stopMusicSync()
+        session.setMusicMirror(true)
+        session.setMusicRainbow(false)
+        session.setMusicColor(LEDColor(r: 0, g: 180, b: 255))
+        await session.startMusicSync()
+
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 500.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        for i in 0..<6 {
+            #expect(session.previewColors[i] == session.previewColors[11 - i])
+        }
+        #expect(session.previewColors[0] == LEDColor(r: 0, g: 180, b: 255))
+    }
+
+    @Test("Beat flash triggers uniform flash on sudden bass transient, decays smoothly, and respects 150 ms debounce")
+    func beatFlashStyleBehavior() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setLEDCount(8)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.beat)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+        session.setMusicSensitivity(100)
+        await session.startMusicSync()
+
+        // Quiet baseline -> stays at v1 5% floor: round(255 * 0.05) == 13
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor(r: 13, g: 13, b: 13), count: 8))
+
+        // Sudden 80 Hz bass kick -> triggers flash near full brightness uniformly
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 80.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.03)
+        await session.renderTick()
+        let kickBrightness = Int(session.previewColors[0].r)
+        #expect(session.previewColors == Array(repeating: session.previewColors[0], count: 8))
+        #expect(kickBrightness > 210)
+
+        // Within 150 ms debounce window (another +0.05s = 0.08s since beat), even sustained bass decays flash instead of re-flashing to 1.0
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        let after50ms = Int(session.previewColors[0].r)
+        #expect(after50ms < kickBrightness)
+
+        // Drop to silence for several frames so flash and bassAvg decay
+        for _ in 0..<15 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.05)
+            await session.renderTick()
+        }
+        let cooledBrightness = Int(session.previewColors[0].r)
+        #expect(cooledBrightness < 60)
+
+        // New bass kick after debounce window (> 0.15s) flashes brightly again and rotates hue in rainbow mode
+        session.setMusicRainbow(true)
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 80.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.03)
+        await session.renderTick()
+        let secondKick = session.previewColors[0]
+        #expect(session.previewColors == Array(repeating: secondKick, count: 8))
+        #expect(max(secondKick.r, max(secondKick.g, secondKick.b)) > 200)
+    }
+
+    @Test("Energy flow propagates from center outward when mirrored, left-to-right when unmirrored, and maps lo/mid/hi to R/G/B in rainbow mode")
+    func energyFlowStyleBehavior() async throws {
+        // Case A: Mirrored + Rainbow -> injects lo/mid/hi as R/G/B at center and flows outward symmetrically
+        let harnessA = TestHarness()
+        let sessionA = harnessA.makeSession()
+        sessionA.setLEDCount(10)
+        sessionA.setMusicSource(.pc)
+        sessionA.setMusicStyle(.flow)
+        sessionA.setMusicMirror(true)
+        sessionA.setMusicRainbow(true)
+        sessionA.setMusicSensitivity(100)
+        await sessionA.startMusicSync()
+
+        // Inject pure bass (100 Hz) at tick 1 -> center indices 4 & 5 get strong Red, ends 0 & 9 still black
+        harnessA.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harnessA.clock.advance(by: 0.025) // steps = round(0.025 * 40) = 1
+        await sessionA.renderTick()
+
+        for i in 0..<5 {
+            #expect(sessionA.previewColors[i] == sessionA.previewColors[9 - i])
+        }
+        #expect(sessionA.previewColors[4].r > 180)
+        #expect(sessionA.previewColors[4].b < 20)
+        #expect(sessionA.previewColors[0] == .black)
+
+        // Advance 4 silent ticks of 0.025s (1 step each) -> red pulse reaches ends 0 & 9 symmetrically!
+        for _ in 0..<4 {
+            harnessA.audio.pushPCM(Self.silenceChunk())
+            harnessA.clock.advance(by: 0.025)
+            await sessionA.renderTick()
+        }
+        for i in 0..<5 {
+            #expect(sessionA.previewColors[i] == sessionA.previewColors[9 - i])
+        }
+        #expect(sessionA.previewColors[0].r > 180)
+
+        // Case B: Unmirrored + Solid musicColor -> injects at LED 0 and shifts right across ticks
+        let harnessB = TestHarness()
+        let sessionB = harnessB.makeSession()
+        sessionB.setLEDCount(6)
+        sessionB.setMusicSource(.pc)
+        sessionB.setMusicStyle(.flow)
+        sessionB.setMusicMirror(false)
+        sessionB.setMusicRainbow(false)
+        sessionB.setMusicColor(LEDColor(r: 0, g: 255, b: 128))
+        sessionB.setMusicSensitivity(100)
+        await sessionB.startMusicSync()
+
+        harnessB.audio.pushPCM(Self.sineChunk(frequencyHz: 600.0, amplitude: 0.9))
+        harnessB.clock.advance(by: 0.025) // 1 step
+        await sessionB.renderTick()
+
+        let injected = sessionB.previewColors[0]
+        #expect(injected.g > 150)
+        #expect(injected.r == 0)
+        #expect(sessionB.previewColors[1] == .black)
+
+        // Next tick with silence shifts the injected color from index 0 to index 1
+        harnessB.audio.pushPCM(Self.silenceChunk())
+        harnessB.clock.advance(by: 0.025) // 1 step
+        await sessionB.renderTick()
+        #expect(sessionB.previewColors[1] == injected)
+    }
+
+    // MARK: - Slice 3: Chunked PCM ring buffer, attack/release envelope, and auto-gain 0.12 floor
+
+    @Test("Chunked PCM input exhibits fast attack, smooth release on silence, and auto-gain recovery toward 0.12 floor")
+    func chunkedPCMAndEnvelopeAndAutoGainFloor() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setLEDCount(8)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+        session.setMusicMirror(false)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+        session.setMusicSensitivity(100)
+        await session.startMusicSync()
+
+        // Stream a 200 Hz sine wave split into 4 realistic 512-sample Core Audio chunks
+        let fullTone = Self.sineChunk(frequencyHz: 200.0, amplitude: 0.8, sampleCount: 2048)
+        for chunkIdx in 0..<4 {
+            let start = chunkIdx * 512
+            let sub = Array(fullTone.samples[start..<(start + 512)])
+            harness.audio.pushPCM(AudioPCMChunk(samples: sub, sampleRate: 48_000.0))
+        }
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let peakBrightness = session.previewColors.map { Int($0.r) }.max() ?? 0
+        #expect(peakBrightness > 200)
+
+        // Push silence: 0.55 FFT smoothing + exp(-dt * 6) band release decay smoothly over several frames rather than snapping to 0
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        let after1Silent = session.previewColors.map { Int($0.r) }.max() ?? 0
+        #expect(after1Silent > 0)
+
+        for _ in 0..<4 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.08)
+            await session.renderTick()
+        }
+        let after5Silent = session.previewColors.map { Int($0.r) }.max() ?? 0
+        #expect(after5Silent > 0)
+        #expect(after5Silent < peakBrightness)
+
+        for _ in 0..<15 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.1)
+            await session.renderTick()
+        }
+        let after20Silent = session.previewColors.map { Int($0.r) }.max() ?? 0
+        #expect(after20Silent < after5Silent)
+
+        // Immediately after the loud burst, peak tracker is high (~1.0), so a quiet tone (-75 dB, amp 0.0005)
+        // produces lower normalized output than after 10 seconds of quiet decay back down to the 0.12 floor.
+        let quietTone = Self.sineChunk(frequencyHz: 200.0, amplitude: 0.0008, sampleCount: 2048)
+        // First measure quiet tone right after a fresh loud peak
+        harness.audio.pushPCM(fullTone)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        // Flush spectrum smoothing with a brief pause (0.4s -> peak decays only slightly from ~1.0 to ~0.9)
+        for _ in 0..<8 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.05)
+            await session.renderTick()
+        }
+        harness.audio.pushPCM(quietTone)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let quietWithHighPeak = session.previewColors.map { Int($0.r) }.max() ?? 0
+
+        // Now let auto-gain peak decay over ~12 seconds of silence (48 ticks * 0.25s = 12s -> exp(-3) ~ 0.05 -> hits 0.12 floor!)
+        for _ in 0..<48 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.25)
+            await session.renderTick()
+        }
+        harness.audio.pushPCM(quietTone)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let quietAtFloorPeak = session.previewColors.map { Int($0.r) }.max() ?? 0
+
+        #expect(quietAtFloorPeak > quietWithHighPeak)
+    }
+
+    // MARK: - Slice 4: Controller built-in microphone (device) & effect # 0..255 steppers
+
+    @Test("Controller built-in mic (device) stops Mac capture, enters hardware mode, sends exact RB 0x85 [3, idx], and steps 0..255")
+    func controllerBuiltInMicAndEffectSteppers() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(6)
+
+        // Start Mac audio first to prove switching to device stops active Mac audio capture
+        session.setMusicSource(.pc)
+        await session.startMusicSync()
+        #expect(session.isMusicCaptureRunning == true)
+
+        await session.selectMusicSource(.device)
+        await session.setControllerMusicEffectIndex(5)
+        harness.transport.clearSent()
+
+        await session.startMusicSync()
+
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(harness.audio.activeSource == nil)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.isMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .controllerMicActive(effectIndex: 5))
+
+        // Exact verified RB 0x85 [3, 5] frame (seq = 2):
+        // 52 42 08 02 85 03 05 2B
+        #expect(harness.transport.sentSerialFrames == [
+            [0x52, 0x42, 0x08, 0x02, 0x85, 0x03, 0x05, 0x2B]
+        ])
+
+        // Software renderTick must NOT send SC/RB LED frames while in controller mic hardware mode
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.count == 1)
+
+        // Next (+1) -> idx 6, seq 3 -> 52 42 08 03 85 03 06 2D
+        await session.stepControllerMusicEffect(by: 1)
+        #expect(session.settings.devMusicIdx == 6)
+        #expect(session.musicSyncStatus == .controllerMicActive(effectIndex: 6))
+        #expect(harness.transport.sentSerialFrames.last == [0x52, 0x42, 0x08, 0x03, 0x85, 0x03, 0x06, 0x2D])
+
+        // Prev (-1) -> idx 5, seq 4 -> 52 42 08 04 85 03 05 2D
+        await session.stepControllerMusicEffect(by: -1)
+        #expect(session.settings.devMusicIdx == 5)
+        #expect(harness.transport.sentSerialFrames.last == [0x52, 0x42, 0x08, 0x04, 0x85, 0x03, 0x05, 0x2D])
+
+        // Clamping at bounds 0 and 255
+        await session.setControllerMusicEffectIndex(-10)
+        #expect(session.settings.devMusicIdx == 0)
+        await session.setControllerMusicEffectIndex(300)
+        #expect(session.settings.devMusicIdx == 255)
+        #expect(harness.transport.sentSerialFrames.last?[6] == 255)
+
+        // Stopping music sync restores software control (.music mode)
+        await session.stopMusicSync()
+        #expect(session.settings.mode == .music)
+        #expect(session.isMusicSyncActive == false)
+        #expect(session.musicSyncStatus == .stopped)
+    }
+
+    @Test("Starting controller built-in mic while disconnected reports clear unavailable status")
+    func controllerBuiltInMicWhenDisconnected() async {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        session.setMusicSource(.device)
+
+        await session.startMusicSync()
+
+        #expect(session.isMusicSyncActive == false)
+        #expect(session.settings.mode != .hardware)
+        if case .unavailable = session.musicSyncStatus {
+            // expected
+        } else {
+            Issue.record("Expected unavailable status when disconnected, got \(session.musicSyncStatus)")
+        }
+        #expect(session.statusMessage != nil)
+    }
+
+    // MARK: - Slice 5: Mac audio -> controller (pcdevice) 50 ms 0x98 loudness feed & firmware hint
+
+    private static func makeDeviceInfoReply(seq: UInt8, fw: (UInt8, UInt8, UInt8)) -> [UInt8] {
+        var r = [UInt8](repeating: 0, count: 24)
+        r[0] = 0x52
+        r[1] = 0x42
+        r[2] = 0x18
+        r[3] = seq
+        r[4] = 0x82
+        r[11] = 63
+        r[21] = fw.0
+        r[22] = fw.1
+        r[23] = fw.2
+        return r
+    }
+
+    @Test("Experimental pcdevice source starts system audio, sends 0x85 [3, idx], and emits 0x98 loudness frames every 50 ms")
+    func pcDevice50msComputerRhythmFeed() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setMusicSource(.pcdevice)
+        await session.setControllerMusicEffectIndex(7)
+        session.setMusicSensitivity(100)
+
+        await session.startMusicSync()
+
+        #expect(harness.audio.startedSources == [.systemAudio])
+        #expect(session.settings.mode == .hardware)
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.isMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .listening(.pcdevice))
+        #expect(session.settings.hasConfirmedSystemAudioPermission == true)
+
+        // Initial RB 0x85 [3, 7] sent on start
+        try #require(harness.transport.sentSerialFrames.count == 1)
+        let initFrame = harness.transport.sentSerialFrames[0]
+        #expect(Array(initFrame[0..<7]) == [0x52, 0x42, 0x08, 0x02, 0x85, 0x03, 0x07])
+
+        // Advance only 30 ms (< 50 ms) with loud audio -> must NOT emit 0x98 yet
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.03)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.count == 1)
+
+        // Advance another 20 ms (total 50 ms >= 50 ms) -> emits RB 0x98 [7, level]
+        harness.clock.advance(by: 0.02)
+        await session.renderTick()
+        try #require(harness.transport.sentSerialFrames.count == 2)
+        let loudFrame = harness.transport.sentSerialFrames[1]
+        #expect(loudFrame.count == 8)
+        #expect(Array(loudFrame[0..<6]) == [0x52, 0x42, 0x08, 0x03, 0x98, 0x07])
+        #expect(loudFrame[6] == 100) // loud tone saturates v / feedPeak * 1.0 -> 100
+        let loudSum = loudFrame.dropLast().reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        #expect(loudFrame[7] == UInt8(loudSum & 0xFF))
+
+        // Lower sensitivity to 50% on loud tone -> next 50 ms tick emits level == 50
+        session.setMusicSensitivity(50)
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        try #require(harness.transport.sentSerialFrames.count == 3)
+        let halfSensFrame = harness.transport.sentSerialFrames[2]
+        #expect(halfSensFrame[4] == 0x98)
+        #expect(halfSensFrame[5] == 7)
+        #expect(halfSensFrame[6] == 50)
+
+        // Stepping effect index sends new 0x85 [3, 8] and subsequent 0x98 uses index 8
+        await session.stepControllerMusicEffect(by: 1)
+        #expect(harness.transport.sentSerialFrames.last?[4] == 0x85)
+        #expect(harness.transport.sentSerialFrames.last?[6] == 8)
+
+        // Silence for several frames -> 0x98 level drops to 0
+        for _ in 0..<25 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.05)
+            await session.renderTick()
+        }
+        let silentFrame = try #require(harness.transport.sentSerialFrames.last)
+        #expect(silentFrame[4] == 0x98)
+        #expect(silentFrame[5] == 8)
+        #expect(silentFrame[6] == 0)
+
+        // Stopping pcdevice stops capture and returns mode to .music
+        await session.stopMusicSync()
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(session.settings.mode == .music)
+    }
+
+    @Test("pcdevice firmware compatibility hint reflects HID >= 1.8.2 support vs older firmware and USB-Serial warnings")
+    func pcDeviceFirmwareCompatibilityHints() async throws {
+        // 1. Disconnected -> info hint
+        let h0 = TestHarness()
+        let s0 = h0.makeSession()
+        #expect(s0.pcDeviceCompatibilityHint.kind == .info)
+
+        // 2. USB-HID with firmware 1.8.2 -> supported
+        let h1 = TestHarness(devices: [Self.sampleHIDDevice])
+        let reply182 = Self.makeDeviceInfoReply(seq: 2, fw: (1, 8, 2)) + Array(repeating: UInt8(0), count: 40)
+        h1.transport.setOnSendHID { report, transport in
+            if report.count >= 5 && report[4] == 0x82 {
+                transport.emit(.receivedHIDInputReport(reply182))
+            }
+        }
+        let s1 = h1.makeSession()
+        try await s1.connect(to: Self.sampleHIDDevice, queryDeviceInfo: true)
+        #expect(s1.pcDeviceCompatibilityHint.kind == .supported)
+        #expect(s1.pcDeviceCompatibilityHint.message.contains("1.8.2"))
+
+        // 3. USB-HID with firmware 1.8.0 (< 1.8.2) -> warning ("may be ignored")
+        let h2 = TestHarness(devices: [Self.sampleHIDDevice])
+        let reply180 = Self.makeDeviceInfoReply(seq: 2, fw: (1, 8, 0)) + Array(repeating: UInt8(0), count: 40)
+        h2.transport.setOnSendHID { report, transport in
+            if report.count >= 5 && report[4] == 0x82 {
+                transport.emit(.receivedHIDInputReport(reply180))
+            }
+        }
+        let s2 = h2.makeSession()
+        try await s2.connect(to: Self.sampleHIDDevice, queryDeviceInfo: true)
+        #expect(s2.pcDeviceCompatibilityHint.kind == .warning)
+        #expect(s2.pcDeviceCompatibilityHint.message.lowercased().contains("may be ignored"))
+
+        // 4. USB-Serial even with newer firmware -> warning ("may be ignored")
+        let h3 = TestHarness(devices: [Self.sampleSerialDevice])
+        let reply190 = Self.makeDeviceInfoReply(seq: 2, fw: (1, 9, 0))
+        h3.transport.setOnSendSerial { bytes, transport in
+            if bytes.count >= 5 && bytes[4] == 0x82 {
+                transport.emit(.receivedSerialBytes(reply190))
+            }
+        }
+        let s3 = h3.makeSession()
+        try await s3.connect(to: Self.sampleSerialDevice, queryDeviceInfo: true)
+        #expect(s3.pcDeviceCompatibilityHint.kind == .warning)
+        #expect(s3.pcDeviceCompatibilityHint.message.lowercased().contains("may be ignored"))
+    }
+
+    // MARK: - Slice 6: Mac microphone (mic), permission-denied handling, and non-user-initiated gating
+
+    @Test("Mac microphone (mic) requests permission when undetermined, captures audio when granted, and surfaces denied status cleanly")
+    func macMicrophonePermissionAndCapture() async {
+        // Case A: Undetermined -> user grants -> starts microphone capture and renders audio
+        let harnessA = TestHarness()
+        harnessA.audio.setAuthorizationStatus(.notDetermined, for: .microphone)
+        harnessA.audio.setRequestAuthorizationResult(true, for: .microphone)
+        let sessionA = harnessA.makeSession()
+        sessionA.setLEDCount(8)
+        sessionA.setMusicSource(.mic)
+        sessionA.setMusicStyle(.spectrum)
+
+        await sessionA.startMusicSync()
+
+        #expect(harnessA.audio.authorizationRequests == [.microphone])
+        #expect(harnessA.audio.startedSources == [.microphone])
+        #expect(sessionA.settings.mode == .music)
+        #expect(sessionA.isMusicCaptureRunning == true)
+        #expect(sessionA.musicSyncStatus == .listening(.mic))
+        #expect(sessionA.statusMessage == nil)
+
+        harnessA.audio.pushPCM(Self.sineChunk(frequencyHz: 300.0, amplitude: 0.8))
+        harnessA.clock.advance(by: 0.033)
+        await sessionA.renderTick()
+        #expect(sessionA.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        // Case B: Already denied -> does not prompt or start, surfaces actionable Microphone permission status
+        let harnessB = TestHarness()
+        harnessB.audio.setAuthorizationStatus(.denied, for: .microphone)
+        let sessionB = harnessB.makeSession()
+        sessionB.setMusicSource(.mic)
+
+        await sessionB.startMusicSync()
+
+        #expect(harnessB.audio.authorizationRequests.isEmpty)
+        #expect(harnessB.audio.startedSources.isEmpty)
+        #expect(sessionB.isMusicCaptureRunning == false)
+        if case let .permissionDenied(kind, message) = sessionB.musicSyncStatus {
+            #expect(kind == .microphone)
+            #expect(message.contains("Microphone"))
+            #expect(sessionB.statusMessage == message)
+        } else {
+            Issue.record("Expected microphone permissionDenied status, got \(sessionB.musicSyncStatus)")
+        }
+
+        // Case C: Undetermined -> user declines -> stays stopped with permissionDenied status
+        let harnessC = TestHarness()
+        harnessC.audio.setAuthorizationStatus(.notDetermined, for: .microphone)
+        harnessC.audio.setRequestAuthorizationResult(false, for: .microphone)
+        let sessionC = harnessC.makeSession()
+        sessionC.setMusicSource(.mic)
+
+        await sessionC.startMusicSync()
+
+        #expect(harnessC.audio.authorizationRequests == [.microphone])
+        #expect(harnessC.audio.startedSources.isEmpty)
+        #expect(sessionC.isMusicCaptureRunning == false)
+        if case let .permissionDenied(kind, _) = sessionC.musicSyncStatus {
+            #expect(kind == .microphone)
+        } else {
+            Issue.record("Expected microphone permissionDenied status, got \(sessionC.musicSyncStatus)")
+        }
+    }
+
+    @Test("System audio permission denial keeps hasConfirmedSystemAudioPermission false and surfaces actionable guidance")
+    func systemAudioPermissionDeniedHandling() async {
+        let harness = TestHarness()
+        harness.audio.setStartError(
+            AudioCaptureError.permissionDenied(
+                .systemAudio,
+                "System audio recording permission denied. Enable OpenDX Remastered in System Settings → Privacy & Security → Screen & System Audio Recording."
+            )
+        )
+        let session = harness.makeSession()
+        session.setMusicSource(.pc)
+
+        await session.startMusicSync()
+
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(session.isMusicSyncActive == false)
+        #expect(session.settings.hasConfirmedSystemAudioPermission == false)
+        if case let .permissionDenied(kind, message) = session.musicSyncStatus {
+            #expect(kind == .systemAudio)
+            #expect(message.contains("Screen & System Audio Recording"))
+            #expect(session.statusMessage == message)
+        } else {
+            Issue.record("Expected systemAudio permissionDenied status, got \(session.musicSyncStatus)")
+        }
+    }
+
+    @Test("Non-user-initiated music sync auto-resume avoids unsolicited OS permission prompts until previously authorized")
+    func nonUserInitiatedAutoResumePermissionGating() async {
+        // System audio without prior confirmed grant -> does NOT call startCapture
+        let harnessPC = TestHarness()
+        let sessionPC = harnessPC.makeSession()
+        sessionPC.setMusicSource(.pc)
+        #expect(sessionPC.settings.hasConfirmedSystemAudioPermission == false)
+
+        await sessionPC.startMusicSync(userInitiated: false)
+        #expect(harnessPC.audio.startedSources.isEmpty)
+        #expect(sessionPC.isMusicCaptureRunning == false)
+        if case let .permissionDenied(kind, _) = sessionPC.musicSyncStatus {
+            #expect(kind == .systemAudio)
+        } else {
+            Issue.record("Expected systemAudio permissionDenied on unconfirmed auto-resume, got \(sessionPC.musicSyncStatus)")
+        }
+
+        // Once confirmed (e.g. restored from persisted settings), auto-resume starts cleanly
+        sessionPC.updateSettings { $0.hasConfirmedSystemAudioPermission = true }
+        await sessionPC.startMusicSync(userInitiated: false)
+        #expect(harnessPC.audio.startedSources == [.systemAudio])
+        #expect(sessionPC.isMusicCaptureRunning == true)
+
+        // Microphone when .notDetermined -> auto-resume does NOT trigger requestAuthorization prompt
+        let harnessMic = TestHarness()
+        harnessMic.audio.setAuthorizationStatus(.notDetermined, for: .microphone)
+        let sessionMic = harnessMic.makeSession()
+        sessionMic.setMusicSource(.mic)
+
+        await sessionMic.startMusicSync(userInitiated: false)
+        #expect(harnessMic.audio.authorizationRequests.isEmpty)
+        #expect(harnessMic.audio.startedSources.isEmpty)
+        #expect(sessionMic.isMusicCaptureRunning == false)
+
+        // When already .authorized -> auto-resume starts cleanly without prompting
+        harnessMic.audio.setAuthorizationStatus(.authorized, for: .microphone)
+        await sessionMic.startMusicSync(userInitiated: false)
+        #expect(harnessMic.audio.authorizationRequests.isEmpty)
+        #expect(harnessMic.audio.startedSources == [.microphone])
+        #expect(sessionMic.isMusicCaptureRunning == true)
+    }
+
+    @Test("Switching to manual Hardware effect or powering off suppresses pcdevice 0x98 computer-rhythm packets")
+    func manualHardwareEffectAndPowerOffSuppress0x98Feed() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setMusicSource(.pcdevice)
+        await session.setControllerMusicEffectIndex(7)
+        await session.startMusicSync(userInitiated: true)
+
+        // Confirm 0x98 emits while pcdevice is active and powered on
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Powering off suppresses 0x98 packets
+        harness.transport.clearSent()
+        session.setPower(false)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Power back on -> 0x98 resumes
+        session.setPower(true)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Sending a manual Hardware effect (type=2, index=1) clears hardwareMusicSyncActive and stops 0x98 bleed
+        await session.sendHardwareEffect(type: 2, index: 1)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+    }
+}
