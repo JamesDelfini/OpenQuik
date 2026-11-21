@@ -58,7 +58,8 @@ public enum RenderPipeline {
         power: Bool,
         brightness: Int,
         reverse: Bool,
-        colorOrder: ColorOrder
+        colorOrder: ColorOrder,
+        wireGamma: Double = 1.0
     ) -> FinalizedFrame {
         let n = max(1, min(253, ledCount))
         let k = power ? Double(max(0, min(100, brightness))) / 100.0 : 0.0
@@ -81,7 +82,10 @@ public enum RenderPipeline {
 
             let srcIdx = reverse ? (n - 1 - i) : i
             let c = srcIdx < colors.count ? colors[srcIdx] : .black
-            let channels = [Double(c.r) * k, Double(c.g) * k, Double(c.b) * k]
+            let rWire = MusicDimmingSettings.applyWireGamma(Double(c.r), gamma: wireGamma) * k
+            let gWire = MusicDimmingSettings.applyWireGamma(Double(c.g), gamma: wireGamma) * k
+            let bWire = MusicDimmingSettings.applyWireGamma(Double(c.b), gamma: wireGamma) * k
+            let channels = [rWire, gWire, bWire]
             wireRGB.append(UInt8(max(0, min(255, Int(channels[i0].rounded())))))
             wireRGB.append(UInt8(max(0, min(255, Int(channels[i1].rounded())))))
             wireRGB.append(UInt8(max(0, min(255, Int(channels[i2].rounded())))))

@@ -69,6 +69,7 @@ struct MusicPanelView: View {
                 }
                 if isAppRenderedSource {
                     stylesCard
+                    MusicDimmingCard(session: session)
                 }
                 if usesSensitivity || isAppRenderedSource {
                     tuningCard

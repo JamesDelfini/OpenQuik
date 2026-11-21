@@ -23,6 +23,10 @@ public final class OpenDXSession {
     public internal(set) var launchAtLoginStatus: LaunchAtLoginStatus = .disabled
     public internal(set) var launchAtLoginMessage: String?
     public internal(set) var isSystemAsleep: Bool = false
+    public internal(set) var musicDimmingCompareClassic: Bool = false
+    public internal(set) var musicDimmingTelemetry: MusicDimmingTelemetry = .empty
+
+    internal var lastMusicTelemetryUpdateTime: TimeInterval = -1
 
     internal let environment: PlatformEnvironment
     internal let screenSyncState = ScreenSyncState()
@@ -519,7 +523,8 @@ public final class OpenDXSession {
         let request = RenderFrameRequest(
             context: RenderContext(ledCount: n, time: elapsedTime, dt: dt, settings: settings),
             overrideActive: overrideActive,
-            isMusicCaptureRunning: isMusicCaptureRunning
+            isMusicCaptureRunning: isMusicCaptureRunning,
+            musicDimming: effectiveMusicDimming
         )
 
         let rendered: RenderedFrameOutput
@@ -533,6 +538,14 @@ public final class OpenDXSession {
             }
         } else {
             rendered = renderKernel.computeFrame(request)
+        }
+
+        if let telemetry = rendered.musicTelemetry,
+           !offloadCompute || lastMusicTelemetryUpdateTime < 0 || (now - lastMusicTelemetryUpdateTime) >= 0.1 {
+            if musicDimmingTelemetry != telemetry {
+                musicDimmingTelemetry = telemetry
+            }
+            lastMusicTelemetryUpdateTime = now
         }
 
         if previewColors != rendered.finalized.previewColors {

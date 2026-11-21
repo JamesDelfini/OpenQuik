@@ -160,6 +160,7 @@ struct MusicSyncTests {
             session.setLEDCount(10)
             session.setMusicSource(.pc)
             session.setMusicStyle(.spectrum)
+            session.setMusicDimmingPreset(.classic)
             session.setMusicMirror(false)
             session.setMusicRainbow(false)
             session.setMusicColor(.white)
@@ -221,6 +222,7 @@ struct MusicSyncTests {
         session.setLEDCount(10)
         session.setMusicSource(.pc)
         session.setMusicStyle(.pulse)
+        session.setMusicDimmingPreset(.classic)
         session.setMusicRainbow(false)
         session.setMusicColor(.white)
         session.setMusicSensitivity(100)
@@ -325,6 +327,7 @@ struct MusicSyncTests {
         session.setLEDCount(8)
         session.setMusicSource(.pc)
         session.setMusicStyle(.beat)
+        session.setMusicDimmingPreset(.classic)
         session.setMusicRainbow(false)
         session.setMusicColor(.white)
         session.setMusicSensitivity(100)
@@ -411,6 +414,7 @@ struct MusicSyncTests {
         sessionB.setLEDCount(6)
         sessionB.setMusicSource(.pc)
         sessionB.setMusicStyle(.flow)
+        sessionB.setMusicDimmingPreset(.classic)
         sessionB.setMusicMirror(false)
         sessionB.setMusicRainbow(false)
         sessionB.setMusicColor(LEDColor(r: 0, g: 255, b: 128))
@@ -442,6 +446,7 @@ struct MusicSyncTests {
         session.setLEDCount(8)
         session.setMusicSource(.pc)
         session.setMusicStyle(.spectrum)
+        session.setMusicDimmingPreset(.classic)
         session.setMusicMirror(false)
         session.setMusicRainbow(false)
         session.setMusicColor(.white)
@@ -894,10 +899,10 @@ struct MusicSyncTests {
         await session.renderTick()
         #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
 
-        // Power back on -> 0x98 resumes
+        // Power back on -> wait for RB 0x85 restore and write gate release, then 0x98 resumes
         session.setPower(true)
-        for _ in 0..<20 {
-            if !harness.transport.sentSerialFrames.isEmpty { break }
+        for _ in 0..<50 {
+            if !harness.transport.sentSerialFrames.isEmpty && !session.isWriteInFlight { break }
             await Task.yield()
         }
         harness.transport.clearSent()
@@ -914,5 +919,214 @@ struct MusicSyncTests {
         harness.clock.advance(by: 0.1)
         await session.renderTick()
         #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+    }
+
+    // MARK: - Slice 7: Music Sync Dimming, Presets, LED Gamma, Persistence & Live Telemetry
+
+    @Test("Balanced and Deep Contrast dim silence to true black, Ambient Glow keeps a subtle floor, and Fixed Ref disables auto-gain boost")
+    func musicDimmingPresetsAndSilenceBehavior() async throws {
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        #expect(session.settings.musicDimming == .balanced)
+
+        session.setLEDCount(6)
+        session.setMusicSource(.pc)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+        session.setMusicSensitivity(100)
+        await session.startMusicSync()
+
+        // Balanced (default) in Bass pulse & Beat flash -> true black in silence
+        session.setMusicStyle(.pulse)
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 6))
+
+        session.setMusicStyle(.beat)
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 6))
+
+        // Ambient Glow keeps a non-zero gentle floor on Bass pulse in silence
+        session.setMusicDimmingPreset(.ambientGlow)
+        session.setMusicStyle(.pulse)
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors[0].r > 0 && session.previewColors[0].r < 50)
+
+        // Fixed Ref keeps auto-gain peak pinned at 1.0 even after 12 seconds of silence,
+        // keeping quiet passages significantly dimmer than Classic's 0.12 floor boost.
+        session.setMusicStyle(.spectrum)
+        session.setMusicMirror(false)
+        session.setMusicDimmingPreset(.fixedReference)
+        for _ in 0..<48 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.25)
+            await session.renderTick()
+        }
+        #expect(session.musicDimmingTelemetry.autoGainPeak >= 0.999)
+
+        let quietTone = Self.sineChunk(frequencyHz: 200.0, amplitude: 0.002)
+        harness.audio.pushPCM(quietTone)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let fixedRefBrightness = session.previewColors.map { Int($0.r) }.max() ?? 0
+
+        // Now compare Classic after 12 seconds of decay -> boosts quiet tone much brighter
+        session.setMusicDimmingPreset(.classic)
+        session.resetMusicDimmingPeak()
+        for _ in 0..<48 {
+            harness.audio.pushPCM(Self.silenceChunk())
+            harness.clock.advance(by: 0.25)
+            await session.renderTick()
+        }
+        harness.audio.pushPCM(quietTone)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        let classicBrightness = session.previewColors.map { Int($0.r) }.max() ?? 0
+
+        #expect(classicBrightness > fixedRefBrightness)
+    }
+
+    @Test("LED Gamma deepens mid-level wire RGB bytes without crushing full peaks and updates live dimming telemetry")
+    func musicDimmingWireGammaAndTelemetry() async throws {
+        let midBass = Self.sineChunk(frequencyHz: 80.0, amplitude: 0.006)
+
+        func runSingleMidBassFrame(ledGamma: Double) async throws -> (previewR: UInt8, wireR: UInt8, telemetry: MusicDimmingTelemetry) {
+            let harness = TestHarness(devices: [Self.sampleSerialDevice])
+            let session = harness.makeSession()
+            try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+            session.setLEDCount(4)
+            session.setTransport(.sc)
+            session.setMusicSource(.pc)
+            session.setMusicStyle(.pulse)
+            session.setMusicRainbow(false)
+            session.setMusicColor(.white)
+            session.setMusicSensitivity(100)
+            session.updateMusicDimming {
+                $0.autoGainFloor = 1.0
+                $0.noiseGate = 0.0
+                $0.curveExponent = 1.0
+                $0.idleFloor = 0.0
+                $0.ledGamma = ledGamma
+            }
+            await session.startMusicSync()
+            session.resetMusicDimmingPeak()
+
+            harness.audio.pushPCM(midBass)
+            harness.clock.advance(by: 0.033)
+            await session.renderTick()
+
+            let frame = try #require(harness.transport.sentSerialFrames.last)
+            return (session.previewColors[0].r, frame[7], session.musicDimmingTelemetry)
+        }
+
+        let linear = try await runSingleMidBassFrame(ledGamma: 1.0)
+        let gamma = try await runSingleMidBassFrame(ledGamma: 2.2)
+
+        #expect(linear.previewR > 40 && linear.previewR < 230)
+        #expect(linear.wireR == linear.previewR)
+        #expect(linear.telemetry.wireMaxChannel == linear.wireR)
+        #expect(linear.telemetry.totalLEDCount == 4)
+        #expect(linear.telemetry.darkLEDCount == 0)
+
+        // With LED gamma = 2.2 on the identical signal, sRGB preview stays identical while linear-PWM wire output deepens
+        #expect(gamma.previewR == linear.previewR)
+        #expect(gamma.wireR < linear.wireR)
+        #expect(gamma.telemetry.wireMaxChannel == gamma.wireR)
+
+        // Loud sustained peak still reaches full 255 even with LED gamma = 2.2
+        let peakHarness = TestHarness(devices: [Self.sampleSerialDevice])
+        let peakSession = peakHarness.makeSession()
+        try await peakSession.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        peakSession.setLEDCount(4)
+        peakSession.setTransport(.sc)
+        peakSession.setMusicSource(.pc)
+        peakSession.setMusicStyle(.pulse)
+        peakSession.setMusicRainbow(false)
+        peakSession.setMusicColor(.white)
+        peakSession.setMusicSensitivity(150)
+        peakSession.updateMusicDimming {
+            $0.autoGainFloor = 1.0
+            $0.noiseGate = 0.0
+            $0.curveExponent = 1.0
+            $0.idleFloor = 0.0
+            $0.ledGamma = 2.2
+        }
+        await peakSession.startMusicSync()
+
+        for _ in 0..<8 {
+            peakHarness.audio.pushPCM(Self.sineChunk(frequencyHz: 80.0, amplitude: 0.9))
+            peakHarness.clock.advance(by: 0.033)
+            await peakSession.renderTick()
+        }
+        #expect(peakSession.musicDimmingTelemetry.wireMaxChannel == 255)
+    }
+
+    @Test("Dimming macro slider, custom clamping, Compare Classic toggle, and persistence round-trip cleanly")
+    func musicDimmingMacroCompareClassicAndPersistence() async throws {
+        let harness = TestHarness()
+        let session1 = harness.makeSession()
+        session1.setLEDCount(4)
+        session1.setMusicSource(.pc)
+        session1.setMusicStyle(.pulse)
+        session1.setMusicRainbow(false)
+        session1.setMusicColor(.white)
+        await session1.startMusicSync()
+
+        // Macro slider endpoints map cleanly to Classic (0%), Balanced (50%), Deep Contrast (100%)
+        session1.setMusicDimmingPercent(0)
+        #expect(session1.settings.musicDimming == .classic)
+        session1.setMusicDimmingPercent(50)
+        #expect(session1.settings.musicDimming == .balanced)
+        session1.setMusicDimmingPercent(100)
+        #expect(session1.settings.musicDimming == .deepContrast)
+
+        // Intermediate macro value interpolates smoothly and sets custom preset
+        session1.setMusicDimmingPercent(75)
+        #expect(session1.settings.musicDimming.preset == .custom)
+        #expect(session1.settings.musicDimming.dimmingPercent == 75)
+        #expect(session1.settings.musicDimming.ledGamma > MusicDimmingSettings.balanced.ledGamma)
+        #expect(session1.settings.musicDimming.ledGamma < MusicDimmingSettings.deepContrast.ledGamma)
+
+        // Custom lever edits clamp out-of-range inputs cleanly
+        session1.updateMusicDimming {
+            $0.autoGainFloor = 5.0
+            $0.noiseGate = 0.99
+            $0.ledGamma = 9.0
+            $0.idleFloor = -1.0
+        }
+        #expect(session1.settings.musicDimming.autoGainFloor == 1.0)
+        #expect(session1.settings.musicDimming.noiseGate == 0.55)
+        #expect(session1.settings.musicDimming.ledGamma == 3.0)
+        #expect(session1.settings.musicDimming.idleFloor == 0.0)
+
+        // Compare Classic overrides live output (4% pulse floor = 10) WITHOUT mutating saved settings.musicDimming
+        let savedBeforeCompare = session1.settings.musicDimming
+        session1.setMusicDimmingCompareClassic(true)
+        #expect(session1.effectiveMusicDimming == .classic)
+        #expect(session1.settings.musicDimming == savedBeforeCompare)
+
+        harness.audio.pushPCM(Self.silenceChunk())
+        harness.clock.advance(by: 0.033)
+        await session1.renderTick()
+        #expect(session1.previewColors == Array(repeating: LEDColor(r: 10, g: 10, b: 10), count: 4))
+
+        // Persist settings and restore in a fresh session (Compare Classic must NOT persist)
+        harness.clock.advance(by: 0.35)
+        await Task.yield()
+        let session2 = harness.makeSession()
+        #expect(session2.settings.musicDimming == savedBeforeCompare)
+        #expect(session2.musicDimmingCompareClassic == false)
+
+        // Legacy persisted JSON without musicDimming key decodes safely to .balanced default
+        let legacyJSON = #"{"mode":"music","sens":120}"#.data(using: .utf8)!
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: legacyJSON)
+        #expect(decoded.mode == .music)
+        #expect(decoded.sens == 120)
+        #expect(decoded.musicDimming == .balanced)
     }
 }

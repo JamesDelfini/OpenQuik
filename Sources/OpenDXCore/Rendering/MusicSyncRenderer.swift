@@ -1,10 +1,7 @@
 import Foundation
 
-/// OpenDX-parity Music Sync visualizer engine supporting all 5 styles:
-/// `spectrum`, `pulse`, `vu`, `beat`, and `flow`.
-///
-/// Dimming math (auto-gain `0.12` floor, `v ** 1.5` spectrum curve, `0.04`/`0.05` floors,
-/// and linear RGB output) is intentionally kept 1:1 with OpenDX for v1 parity.
+/// Music Sync visualizer engine supporting all 5 OpenDX styles (`spectrum`, `pulse`, `vu`,
+/// `beat`, and `flow`) plus configurable dynamic dimming, noise gate, and peak-tracker curves.
 final class MusicSyncRenderer {
     private var bands: [Double] = []
     private var peak: Double = 0.2
@@ -26,7 +23,15 @@ final class MusicSyncRenderer {
         flowBuffer.removeAll(keepingCapacity: true)
     }
 
-    func render(context: RenderContext, dsp: MusicDSP) -> [LEDColor] {
+    func resetPeak(floor: Double = 0.2) {
+        peak = max(0.2, floor)
+    }
+
+    func render(
+        context: RenderContext,
+        dsp: MusicDSP,
+        dimming: MusicDimmingSettings = .default
+    ) -> (colors: [LEDColor], telemetry: MusicDimmingTelemetry) {
         let n = max(1, min(253, context.ledCount))
         let dt = context.dt
         let t = context.time
@@ -43,7 +48,7 @@ final class MusicSyncRenderer {
             bands = [Double](repeating: 0, count: bandCount)
         }
 
-        let decay = exp(-dt * 6.0)
+        let decay = exp(-dt * 6.0 * dimming.releaseMultiplier)
         var frameMax = 0.0
         for b in 0..<bandCount {
             let f0 = 40.0 * pow(350.0, Double(b) / Double(bandCount))
@@ -57,11 +62,12 @@ final class MusicSyncRenderer {
             }
         }
 
-        peak = max(frameMax, max(peak * exp(-dt * 0.25), 0.12))
+        peak = max(frameMax, max(peak * exp(-dt * dimming.peakDecayRate), dimming.autoGainFloor))
 
         @inline(__always)
         func norm(_ v: Double) -> Double {
-            min(1.0, max(0.0, (v / peak) * gain))
+            let linear = min(1.0, max(0.0, (v / peak) * gain))
+            return dimming.applyNoiseGate(linear)
         }
 
         @inline(__always)
@@ -78,25 +84,40 @@ final class MusicSyncRenderer {
         let level = norm(dsp.bandLevel(lowHz: 40, highHz: 8000))
         let denom = mirror ? Double(n) / 2.0 : Double(n)
 
+        let telemetry = MusicDimmingTelemetry(
+            rawFrameMax: frameMax,
+            autoGainPeak: peak,
+            effectiveBoost: peak > 0 ? gain / peak : 0,
+            gatedBass: bass,
+            gatedLevel: level,
+            totalLEDCount: n
+        )
+
+        let colors: [LEDColor]
         switch settings.music {
         case .spectrum:
+            let expVal = dimming.useClassicPerStyleCurves ? 1.5 : dimming.curveExponent
             var out: [LEDColor] = []
             out.reserveCapacity(n)
             for i in 0..<n {
                 let b = min(bandCount - 1, Int(floor((Double(idx(i)) / denom) * Double(bandCount))))
-                let intensity = pow(norm(bands[b]), 1.5)
+                let intensity = pow(norm(bands[b]), expVal)
                 let rgb = ColorMath.scale(colAt(Double(b) / Double(bandCount)), intensity)
                 out.append(rgb.ledColor)
             }
-            return out
+            colors = out
 
         case .pulse:
+            let floorVal = dimming.useClassicPerStyleFloors ? 0.04 : dimming.idleFloor
+            let expVal = dimming.useClassicPerStyleCurves ? 1.6 : dimming.curveExponent
             let c = rainbow ? ColorMath.hsv(t * 0.05) : base
-            let rgb = ColorMath.scale(c, 0.04 + 0.96 * pow(bass, 1.6))
-            return Array(repeating: rgb.ledColor, count: n)
+            let rgb = ColorMath.scale(c, floorVal + (1.0 - floorVal) * pow(bass, expVal))
+            colors = Array(repeating: rgb.ledColor, count: n)
 
         case .vu:
-            vu = level > vu ? level : vu * exp(-dt * 3.0)
+            let vuCurve = dimming.useClassicPerStyleCurves ? 1.0 : max(1.0, dimming.curveExponent / 1.5)
+            let shapedLevel = vuCurve == 1.0 ? level : pow(level, vuCurve)
+            vu = shapedLevel > vu ? shapedLevel : vu * exp(-dt * 3.0 * dimming.releaseMultiplier)
             let vuGreen = RGBFloat(r: 0, g: 255, b: 60)
             let vuRed = RGBFloat(r: 255, g: 0, b: 0)
             var out: [LEDColor] = []
@@ -110,7 +131,7 @@ final class MusicSyncRenderer {
                     out.append(.black)
                 }
             }
-            return out
+            colors = out
 
         case .beat:
             bassAvg = bassAvg * 0.92 + bass * 0.08
@@ -119,22 +140,26 @@ final class MusicSyncRenderer {
                 flash = 1.0
                 beatHue = ColorMath.posMod(beatHue + 0.2 + Double.random(in: 0..<1) * 0.4, 1.0)
             }
-            flash *= exp(-dt * 4.0)
+            flash *= exp(-dt * 4.0 * dimming.releaseMultiplier)
+            let floorVal = dimming.useClassicPerStyleFloors ? 0.05 : dimming.idleFloor
+            let flashShape = dimming.useClassicPerStyleCurves ? 1.0 : max(1.0, dimming.curveExponent / 1.5)
+            let shapedFlash = flashShape == 1.0 ? flash : pow(flash, flashShape)
             let c = rainbow ? ColorMath.hsv(beatHue) : base
-            let rgb = ColorMath.scale(c, 0.05 + 0.95 * flash)
-            return Array(repeating: rgb.ledColor, count: n)
+            let rgb = ColorMath.scale(c, floorVal + (1.0 - floorVal) * shapedFlash)
+            colors = Array(repeating: rgb.ledColor, count: n)
 
         case .flow:
             if flowBuffer.count != n {
                 flowBuffer = Array(repeating: .black, count: n)
             }
             let steps = max(1, Int((dt * 40.0).rounded()))
+            let expVal = dimming.useClassicPerStyleCurves ? 1.4 : dimming.curveExponent
             let lo = norm(dsp.bandLevel(lowHz: 30, highHz: 200))
             let mid = norm(dsp.bandLevel(lowHz: 200, highHz: 2000))
             let hi = norm(dsp.bandLevel(lowHz: 2000, highHz: 12000))
             let c: RGBFloat = rainbow
-                ? RGBFloat(r: 255.0 * pow(lo, 1.4), g: 255.0 * pow(mid, 1.4), b: 255.0 * pow(hi, 1.4))
-                : ColorMath.scale(base, pow(level, 1.4))
+                ? RGBFloat(r: 255.0 * pow(lo, expVal), g: 255.0 * pow(mid, expVal), b: 255.0 * pow(hi, expVal))
+                : ColorMath.scale(base, pow(level, expVal))
             let half = Int(ceil(Double(n) / 2.0))
 
             for _ in 0..<steps {
@@ -161,7 +186,9 @@ final class MusicSyncRenderer {
                 }
             }
 
-            return flowBuffer.map(\.ledColor)
+            colors = flowBuffer.map(\.ledColor)
         }
+
+        return (colors, telemetry)
     }
 }

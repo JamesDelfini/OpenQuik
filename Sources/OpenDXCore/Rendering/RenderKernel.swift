@@ -5,11 +5,13 @@ internal struct RenderFrameRequest: Sendable {
     let context: RenderContext
     let overrideActive: Bool
     let isMusicCaptureRunning: Bool
+    let musicDimming: MusicDimmingSettings
 }
 
 internal struct RenderedFrameOutput: Sendable {
     let finalized: FinalizedFrame
     let groups: [UInt8]
+    let musicTelemetry: MusicDimmingTelemetry?
 }
 
 /// Thread-safe compute kernel that executes lighting renderers, Music Sync FFT DSP,
@@ -78,31 +80,52 @@ internal final class RenderKernel: @unchecked Sendable {
         }
     }
 
+    func resetMusicPeak(floor: Double) {
+        lock.withLockUnchecked {
+            musicRenderer.resetPeak(floor: floor)
+        }
+    }
+
     func computeFrame(_ request: RenderFrameRequest) -> RenderedFrameOutput {
         let n = request.context.ledCount
         let settings = request.context.settings
         let rawColors: [LEDColor]
+        var musicTelemetry: MusicDimmingTelemetry?
 
         if request.overrideActive {
             rawColors = RenderPipeline.orientationTestColors(ledCount: n)
         } else {
-            rawColors = lock.withLockUnchecked {
+            let computed: ([LEDColor], MusicDimmingTelemetry?) = lock.withLockUnchecked {
                 if var renderer = renderers[settings.mode] {
                     let result = renderer.render(context: request.context)
                     renderers[settings.mode] = renderer
-                    return result
+                    return (result, nil)
                 }
                 if settings.mode == .music {
                     guard request.isMusicCaptureRunning else {
-                        return Array(repeating: .black, count: n)
+                        return (
+                            Array(repeating: .black, count: n),
+                            MusicDimmingTelemetry(totalLEDCount: n)
+                        )
                     }
                     let sampleRate = audioBuffer.snapshot(into: &scratchSamples)
                     musicDSP.process(samples: scratchSamples, sampleRate: sampleRate)
-                    return musicRenderer.render(context: request.context, dsp: musicDSP)
+                    let rendered = musicRenderer.render(
+                        context: request.context,
+                        dsp: musicDSP,
+                        dimming: request.musicDimming
+                    )
+                    return (rendered.colors, rendered.telemetry)
                 }
-                return Array(repeating: .black, count: n)
+                return (Array(repeating: .black, count: n), nil)
             }
+            rawColors = computed.0
+            musicTelemetry = computed.1
         }
+
+        let wireGamma = (settings.mode == .music && !request.overrideActive)
+            ? request.musicDimming.ledGamma
+            : 1.0
 
         let finalized = RenderPipeline.finalize(
             colors: rawColors,
@@ -110,10 +133,37 @@ internal final class RenderKernel: @unchecked Sendable {
             power: settings.power,
             brightness: settings.clampedBrightness,
             reverse: settings.reverse,
-            colorOrder: settings.order
+            colorOrder: settings.order,
+            wireGamma: wireGamma
         )
+
+        if var tel = musicTelemetry {
+            var maxByte: UInt8 = 0
+            var sumBytes = 0
+            var darkCount = 0
+            let rgb = finalized.wireRGB
+            let ledCount = min(n, rgb.count / 3)
+            for i in 0..<ledCount {
+                let r = rgb[3 * i]
+                let g = rgb[3 * i + 1]
+                let b = rgb[3 * i + 2]
+                if r > maxByte { maxByte = r }
+                if g > maxByte { maxByte = g }
+                if b > maxByte { maxByte = b }
+                sumBytes += Int(r) + Int(g) + Int(b)
+                if r == 0 && g == 0 && b == 0 {
+                    darkCount += 1
+                }
+            }
+            tel.wireMaxChannel = maxByte
+            tel.wireMeanChannel = ledCount > 0 ? Double(sumBytes) / Double(ledCount * 3) : 0
+            tel.darkLEDCount = darkCount
+            tel.totalLEDCount = ledCount
+            musicTelemetry = tel
+        }
+
         let groups = WireProtocol.toGroups(rgb: finalized.wireRGB, ledCount: n)
-        return RenderedFrameOutput(finalized: finalized, groups: groups)
+        return RenderedFrameOutput(finalized: finalized, groups: groups, musicTelemetry: musicTelemetry)
     }
 
     func computeFrameOffMainThread(_ request: RenderFrameRequest) async -> RenderedFrameOutput {

@@ -160,6 +160,46 @@ extension OpenDXSession {
         scheduleSettingsSave()
     }
 
+    public var effectiveMusicDimming: MusicDimmingSettings {
+        musicDimmingCompareClassic ? .classic : settings.musicDimming
+    }
+
+    public func setMusicDimmingPreset(_ preset: MusicDimmingPreset) {
+        settings.musicDimming = .forPreset(preset)
+        musicDimmingCompareClassic = false
+        invalidateFrameCache()
+        scheduleSettingsSave()
+    }
+
+    public func setMusicDimmingPercent(_ percent: Int) {
+        settings.musicDimming = .fromDimmingPercent(percent)
+        musicDimmingCompareClassic = false
+        invalidateFrameCache()
+        scheduleSettingsSave()
+    }
+
+    public func updateMusicDimming(_ mutate: (inout MusicDimmingSettings) -> Void) {
+        var next = settings.musicDimming
+        next.preset = .custom
+        next.useClassicPerStyleCurves = false
+        next.useClassicPerStyleFloors = false
+        mutate(&next)
+        settings.musicDimming = next.clamped()
+        musicDimmingCompareClassic = false
+        invalidateFrameCache()
+        scheduleSettingsSave()
+    }
+
+    public func setMusicDimmingCompareClassic(_ enabled: Bool) {
+        musicDimmingCompareClassic = enabled
+        invalidateFrameCache()
+    }
+
+    public func resetMusicDimmingPeak() {
+        renderKernel.resetMusicPeak(floor: effectiveMusicDimming.autoGainFloor)
+        invalidateFrameCache()
+    }
+
     public func setControllerMusicEffectIndex(_ index: Int) async {
         let clamped = max(0, min(255, index))
         settings.devMusicIdx = clamped

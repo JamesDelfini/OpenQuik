@@ -61,6 +61,6 @@ if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]] || ! mkdir -p "${HOME}/Library/org
 fi
 
 echo "==> Running swift test..."
-swift test "${SWIFT_TEST_ARGS[@]}"
+swift test ${SWIFT_TEST_ARGS[@]+"${SWIFT_TEST_ARGS[@]}"}
 
 echo "==> All checks passed."

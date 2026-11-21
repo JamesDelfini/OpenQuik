@@ -354,6 +354,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var musicColor: LEDColor
     public var musicRainbow: Bool
     public var musicMirror: Bool
+    public var musicDimming: MusicDimmingSettings
 
     public var syncStyle: ScreenSyncStyle
     public var smooth: Int
@@ -401,6 +402,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         musicColor: LEDColor = LEDColor(hex: "#ff2a6d")!,
         musicRainbow: Bool = true,
         musicMirror: Bool = true,
+        musicDimming: MusicDimmingSettings = .default,
         syncStyle: ScreenSyncStyle = .edges,
         smooth: Int = 40,
         satBoost: Int = 25,
@@ -443,6 +445,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.musicColor = musicColor
         self.musicRainbow = musicRainbow
         self.musicMirror = musicMirror
+        self.musicDimming = musicDimming.clamped()
         self.syncStyle = syncStyle
         self.smooth = smooth
         self.satBoost = satBoost
@@ -507,6 +510,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.musicColor = try c.decodeIfPresent(LEDColor.self, forKey: .musicColor) ?? defaults.musicColor
         self.musicRainbow = try c.decodeIfPresent(Bool.self, forKey: .musicRainbow) ?? defaults.musicRainbow
         self.musicMirror = try c.decodeIfPresent(Bool.self, forKey: .musicMirror) ?? defaults.musicMirror
+        self.musicDimming = (try c.decodeIfPresent(MusicDimmingSettings.self, forKey: .musicDimming) ?? defaults.musicDimming).clamped()
         self.syncStyle = try c.decodeIfPresent(ScreenSyncStyle.self, forKey: .syncStyle) ?? defaults.syncStyle
         self.smooth = try c.decodeIfPresent(Int.self, forKey: .smooth) ?? defaults.smooth
         self.satBoost = try c.decodeIfPresent(Int.self, forKey: .satBoost) ?? defaults.satBoost
