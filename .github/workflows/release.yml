@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v1.0.0)"
+        required: true
+        default: "v1.0.0"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Checkout tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Run checks and test suite
+        run: ./scripts/check.sh
+
+      - name: Build and verify .app bundle
+        run: ./scripts/build-app.sh
+
+      - name: Package macOS release archive
+        run: |
+          mkdir -p release-assets
+          ZIP_NAME="OpenDXRemastered-${RELEASE_TAG}-macOS.zip"
+          ditto -c -k --sequesterRsrc --keepParent dist/OpenDXRemastered.app "release-assets/${ZIP_NAME}"
+          (cd release-assets && shasum -a 256 "${ZIP_NAME}" > "${ZIP_NAME}.sha256")
+
+      - name: Generate release description
+        run: |
+          cat > release-notes.md <<'EOF'
+          ## OpenDX Remastered __TAG__
+
+          A standalone, native macOS menu-bar remaster of **[OpenDX](https://github.com/ayhamo/OpenDX)** (by [@ayhamo](https://github.com/ayhamo)) for **Robobloq / QuikLight** USB LED strip controllers (`1A86:FE07` USB-HID and `1A86:FE0C` USB-Serial), built in Swift 6, SwiftUI, and AppKit.
+
+          ### Highlights
+          - **Native USB-HID & USB-Serial:** Direct IOKit HID (with exclusive seize + shared fallback diagnostics) and POSIX serial transports, auto-connect, hot-plug recovery, multi-device switcher, and automatic `RB 0x82` hardware detection (`SC` fast frames & legacy `RB 0x86` fallback).
+          - **Static Color, Gradients & 17 Software Effects:** 11 preset swatches, custom picker, animated 2/3-stop gradients, and all 17 OpenDX lighting effects.
+          - **Music Sync + Dimming & Live DSP Telemetry:** Zero-driver macOS system audio via **Core Audio Process Tap** (`macOS 14.2+`), Mac mic, controller onboard mic, and experimental `0x98` computer-rhythm; 5 visualizer styles (`Spectrum`, `Bass pulse`, `VU meter`, `Beat flash`, `Energy flow`); persisted **Dimming & Dynamics** presets (`Classic`, `Balanced`, `Deep Contrast`, `Ambient Glow`, `Fixed Ref`), unified `0–100%` Dimming slider, live Compare Classic A/B toggle, live audio/wire meters, and 7 fine-grained DSP & physical-strip LED gamma knobs.
+          - **Screen Sync (Ambilight):** Native `ScreenCaptureKit` capture with multi-display picker, configurable perimeter LED layout, smoothing, saturation boost, edge depth, and dark-scene black cut.
+          - **Hardware Onboard Modes & macOS Lifecycle:** Direct `RB 0x85` onboard effects with synced master power (`0x97`/`0x85`), menu-bar resident popover + full desktop window, Launch at Login (`SMAppService`), sleep/wake auto-off & restore, turn-off on quit, App Nap prevention, and live Debug Log with one-click Copy.
+
+          ### Requirements & Installation
+          - **macOS 14.2 (Sonoma) or later** (Apple Silicon build attached; Intel Macs can build from source via `./scripts/build-app.sh`).
+          - Download `OpenDXRemastered-__TAG__-macOS.zip`, unzip it, and move `OpenDXRemastered.app` to `/Applications`.
+          - **First launch (ad-hoc signed build):** Because this open-source release is ad-hoc signed rather than Apple-notarized, macOS Gatekeeper may warn on first open. Either right-click the app → **Open**, or run:
+            ```bash
+            xattr -cr /Applications/OpenDXRemastered.app
+            ```
+          - Grant **Screen & System Audio Recording** permission when prompted for Mac system audio Music Sync or Screen Sync.
+          EOF
+          sed -i '' "s|__TAG__|${RELEASE_TAG}|g" release-notes.md
+
+          PREV_TAG="$(git describe --tags --abbrev=0 "${RELEASE_TAG}^" 2>/dev/null || true)"
+          if [[ -n "${PREV_TAG}" ]]; then
+            {
+              echo ""
+              echo "### Changes since ${PREV_TAG}"
+              git log "${PREV_TAG}..${RELEASE_TAG}" --pretty=format:"- %s (%h)"
+            } >> release-notes.md
+          fi
+
+      - name: Publish GitHub Release
+        run: |
+          ARCHIVE="release-assets/OpenDXRemastered-${RELEASE_TAG}-macOS.zip"
+          CHECKSUM="${ARCHIVE}.sha256"
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" \
+              --title "OpenDX Remastered ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+            gh release upload "${RELEASE_TAG}" "${ARCHIVE}" "${CHECKSUM}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${ARCHIVE}" "${CHECKSUM}" \
+              --title "OpenDX Remastered ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          fi
