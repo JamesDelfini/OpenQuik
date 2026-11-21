@@ -165,11 +165,15 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
     private struct State {
         var devices: [USBDeviceDescriptor] = []
         var openedDevice: USBDeviceDescriptor?
+        var openHistory: [USBDeviceDescriptor] = []
+        var closeCount: Int = 0
         var eventHandler: (@Sendable (ControllerTransportEvent) -> Void)?
         var sentHIDReports: [[UInt8]] = []
         var sentSerialFrames: [[UInt8]] = []
         var onSendHID: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?
         var onSendSerial: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?
+        var onOpen: (@Sendable (USBDeviceDescriptor) throws -> Void)?
+        var onWriteError: (@Sendable () throws -> Void)?
         var holdWrites: Bool = false
         var heldWriteContinuations: [CheckedContinuation<Void, Never>] = []
         var inFlightWriteCount: Int = 0
@@ -188,6 +192,14 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
 
     var openedDevice: USBDeviceDescriptor? {
         state.withLock { $0.openedDevice }
+    }
+
+    var openHistory: [USBDeviceDescriptor] {
+        state.withLock { $0.openHistory }
+    }
+
+    var closeCount: Int {
+        state.withLock { $0.closeCount }
     }
 
     var sentHIDReports: [[UInt8]] {
@@ -242,6 +254,14 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
         state.withLock { $0.onSendSerial = handler }
     }
 
+    func setOnOpen(_ handler: (@Sendable (USBDeviceDescriptor) throws -> Void)?) {
+        state.withLock { $0.onOpen = handler }
+    }
+
+    func setOnWriteError(_ handler: (@Sendable () throws -> Void)?) {
+        state.withLock { $0.onWriteError = handler }
+    }
+
     func emit(_ event: ControllerTransportEvent) {
         let handler = state.withLock { s -> (@Sendable (ControllerTransportEvent) -> Void)? in
             if case let .devicesChanged(devices) = event {
@@ -265,14 +285,28 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
     }
 
     func open(device: USBDeviceDescriptor) async throws {
-        state.withLock { $0.openedDevice = device }
+        let openHook = state.withLock { $0.onOpen }
+        if let openHook {
+            try openHook(device)
+        }
+        state.withLock { s in
+            s.openedDevice = device
+            s.openHistory.append(device)
+        }
     }
 
     func close() async {
-        state.withLock { $0.openedDevice = nil }
+        state.withLock { s in
+            s.openedDevice = nil
+            s.closeCount += 1
+        }
     }
 
     func sendHIDOutputReport(_ report: [UInt8]) async throws {
+        let writeErrorHook = state.withLock { $0.onWriteError }
+        if let writeErrorHook {
+            try writeErrorHook()
+        }
         let (shouldHold, hook) = state.withLock { s -> (Bool, (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) in
             s.inFlightWriteCount += 1
             s.sentHIDReports.append(report)
@@ -290,6 +324,10 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
     }
 
     func sendSerialBytes(_ bytes: [UInt8]) async throws {
+        let writeErrorHook = state.withLock { $0.onWriteError }
+        if let writeErrorHook {
+            try writeErrorHook()
+        }
         let (shouldHold, hook) = state.withLock { s -> (Bool, (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) in
             s.inFlightWriteCount += 1
             s.sentSerialFrames.append(bytes)
