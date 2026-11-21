@@ -398,16 +398,134 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
 }
 
 final class FakeScreenCapture: ScreenCaptureAdapter, Sendable {
-    func preflightPermission() -> Bool { false }
-    func listDisplays() async throws -> [DisplayDescriptor] { [] }
-    func setDisplayChangeHandler(_ handler: @escaping @Sendable ([DisplayDescriptor]) -> Void) {}
+    private struct State {
+        var permissionGranted: Bool = true
+        var displays: [DisplayDescriptor] = []
+        var listDisplaysError: (any Error)?
+        var startCaptureError: (any Error)?
+        var listDisplaysCallCount: Int = 0
+        var startCaptureCalls: [(displayID: UInt32, fps: Int)] = []
+        var stopCaptureCallCount: Int = 0
+        var activeDisplayID: UInt32?
+        var displayChangeHandler: (@Sendable ([DisplayDescriptor]) -> Void)?
+        var frameHandler: (@Sendable (ScreenFrame) -> Void)?
+        var errorHandler: (@Sendable (String) -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(
+        displays: [DisplayDescriptor] = [],
+        permissionGranted: Bool = true
+    ) {
+        state.withLock { s in
+            s.displays = displays
+            s.permissionGranted = permissionGranted
+        }
+    }
+
+    var startCaptureCalls: [(displayID: UInt32, fps: Int)] {
+        state.withLock { $0.startCaptureCalls }
+    }
+
+    var stopCaptureCallCount: Int {
+        state.withLock { $0.stopCaptureCallCount }
+    }
+
+    var listDisplaysCallCount: Int {
+        state.withLock { $0.listDisplaysCallCount }
+    }
+
+    var activeDisplayID: UInt32? {
+        state.withLock { $0.activeDisplayID }
+    }
+
+    func setPermissionGranted(_ granted: Bool) {
+        state.withLock { $0.permissionGranted = granted }
+    }
+
+    func setDisplays(_ displays: [DisplayDescriptor]) {
+        state.withLock { $0.displays = displays }
+    }
+
+    func setListDisplaysError(_ error: (any Error)?) {
+        state.withLock { $0.listDisplaysError = error }
+    }
+
+    func setStartCaptureError(_ error: (any Error)?) {
+        state.withLock { $0.startCaptureError = error }
+    }
+
+    func emitDisplaysChanged(_ displays: [DisplayDescriptor]) {
+        let handler = state.withLock { s -> (@Sendable ([DisplayDescriptor]) -> Void)? in
+            s.displays = displays
+            return s.displayChangeHandler
+        }
+        handler?(displays)
+    }
+
+    func emitFrame(_ frame: ScreenFrame) {
+        let handler = state.withLock { $0.frameHandler }
+        handler?(frame)
+    }
+
+    func emitStreamError(_ message: String) {
+        let handler = state.withLock { s -> (@Sendable (String) -> Void)? in
+            s.activeDisplayID = nil
+            s.frameHandler = nil
+            return s.errorHandler
+        }
+        handler?(message)
+    }
+
+    func preflightPermission() -> Bool {
+        state.withLock { $0.permissionGranted }
+    }
+
+    func listDisplays() async throws -> [DisplayDescriptor] {
+        let result: Result<[DisplayDescriptor], any Error> = state.withLock { s in
+            s.listDisplaysCallCount += 1
+            if let error = s.listDisplaysError {
+                return .failure(error)
+            }
+            return .success(s.displays)
+        }
+        return try result.get()
+    }
+
+    func setDisplayChangeHandler(_ handler: @escaping @Sendable ([DisplayDescriptor]) -> Void) {
+        state.withLock { $0.displayChangeHandler = handler }
+    }
+
     func startCapture(
         displayID: UInt32,
         fps: Int,
         frameHandler: @escaping @Sendable (ScreenFrame) -> Void,
         errorHandler: @escaping @Sendable (String) -> Void
-    ) async throws {}
-    func stopCapture() async {}
+    ) async throws {
+        let err: (any Error)? = state.withLock { s in
+            s.startCaptureCalls.append((displayID: displayID, fps: fps))
+            if let error = s.startCaptureError {
+                return error
+            }
+            s.activeDisplayID = displayID
+            s.frameHandler = frameHandler
+            s.errorHandler = errorHandler
+            return nil
+        }
+        if let err {
+            throw err
+        }
+    }
+
+    func stopCapture() async {
+        state.withLock { s in
+            s.stopCaptureCallCount += 1
+            s.activeDisplayID = nil
+            s.frameHandler = nil
+            s.errorHandler = nil
+        }
+    }
 }
 
 final class FakeSystemLifecycle: SystemLifecycleAdapter, Sendable {

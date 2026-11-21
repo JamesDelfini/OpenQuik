@@ -213,11 +213,7 @@ struct MainWindowView: View {
         case .music:
             MusicPanelView(session: session)
         case .screenSync:
-            PlaceholderPanelView(
-                title: "Screen Sync",
-                systemImage: "display",
-                description: "ScreenCaptureKit ambilight and perimeter LED layout editor will appear here."
-            )
+            ScreenSyncPanelView(session: session)
         case .hardware:
             HardwarePanelView(session: session)
         case .settings:
