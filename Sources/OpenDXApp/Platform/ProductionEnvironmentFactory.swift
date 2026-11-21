@@ -7,7 +7,7 @@ enum ProductionEnvironmentFactory {
             controllerTransport: NativeUSBControllerTransportAdapter(),
             audioCapture: NativeAudioCaptureAdapter(),
             screenCapture: ScreenCaptureKitAdapter(),
-            systemLifecycle: PlaceholderSystemLifecycleAdapter(),
+            systemLifecycle: NativeSystemLifecycleAdapter(),
             settingsStore: UserDefaultsSettingsStore(),
             clock: SystemClockAdapter()
         )

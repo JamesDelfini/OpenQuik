@@ -3,9 +3,12 @@ import OpenDXCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static let terminationFlushTimeoutMilliseconds = 450
+
     private let session: OpenDXSession
     private var mainWindowController: MainWindowController?
     private var statusItemController: StatusItemController?
+    private var hasStartedTermination = false
 
     override init() {
         let environment = ProductionEnvironmentFactory.makeEnvironment()
@@ -26,11 +29,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
-        session.startDiscovery()
-        session.startRenderLoop()
-
-        if !session.settings.hasLaunchedBefore {
+        let shouldOpenWindow = session.prepareLaunch()
+        if shouldOpenWindow {
             openMainWindow()
+        }
+
+        Task { @MainActor [weak self] in
+            await self?.session.resumeSavedModeOnLaunch()
         }
     }
 
@@ -38,8 +43,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         false
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !hasStartedTermination else {
+            return .terminateLater
+        }
+        hasStartedTermination = true
+
+        var didReply = false
+        let completeTermination: @MainActor () -> Void = {
+            guard !didReply else { return }
+            didReply = true
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+
+        let timeoutTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(Self.terminationFlushTimeoutMilliseconds))
+            guard !Task.isCancelled else { return }
+            completeTermination()
+        }
+
+        Task { @MainActor [weak self] in
+            await self?.session.prepareForTermination()
+            timeoutTask.cancel()
+            completeTermination()
+        }
+
+        return .terminateLater
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         session.stopRenderLoop()
+        session.stopLifecycleObserving()
         session.stopDiscovery()
         session.flushPendingSettingsSave()
     }

@@ -149,6 +149,8 @@ extension OpenDXSession {
     func scheduleAutoConnectIfNeeded() {
         guard isDiscoveryActive,
               !userDisconnectedManually,
+              !isSystemAsleep,
+              !isTerminating,
               connectionState == .disconnected,
               !attachedDevices.isEmpty else {
             return
@@ -163,6 +165,8 @@ extension OpenDXSession {
             defer { self.autoConnectTask = nil }
             guard self.isDiscoveryActive,
                   !self.userDisconnectedManually,
+                  !self.isSystemAsleep,
+                  !self.isTerminating,
                   self.connectionState == .disconnected else {
                 return
             }
@@ -235,7 +239,8 @@ extension OpenDXSession {
             sentFramesInWindow = 0
             fpsWindowStart = nil
             consecutiveWriteErrors = 0
-            environment.systemLifecycle.endStreamingActivity()
+            connectionState = .disconnected
+            updateStreamingActivityAssertion()
         }
 
         connectionState = .connecting(device)
@@ -267,14 +272,15 @@ extension OpenDXSession {
         fpsWindowStart = environment.clock.now
         sentFramesInWindow = 0
         appendDebugLog("Connected to \(device.name) (\(device.transportKind.displayName))")
-        if isRenderLoopRunning {
-            environment.systemLifecycle.beginStreamingActivity(
-                reason: "Streaming real-time LED frames to USB controller"
-            )
-        }
+        updateStreamingActivityAssertion()
         if queryDeviceInfo {
             _ = await readDeviceInfo()
         }
+        guard connectionGeneration == capturedGeneration,
+              connectionState.connectedDevice?.id == device.id else {
+            return
+        }
+        await handleControllerConnectedForLifecycle()
     }
 
     func clearConnectionState(statusMessage newMessage: String?) {
@@ -288,7 +294,7 @@ extension OpenDXSession {
             musicSyncStatus = .stopped
         }
         invalidateFrameCache()
-        environment.systemLifecycle.endStreamingActivity()
+        updateStreamingActivityAssertion()
         statusMessage = newMessage
     }
 

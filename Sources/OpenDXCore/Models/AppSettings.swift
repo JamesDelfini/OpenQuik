@@ -381,6 +381,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var selectedDisplayName: String?
     public var hasLaunchedBefore: Bool
     public var hasConfirmedSystemAudioPermission: Bool
+    public var hardwareMusicSyncActive: Bool
 
     public init(
         mode: LightingMode = .effects,
@@ -422,7 +423,8 @@ public struct AppSettings: Codable, Equatable, Sendable {
         selectedDisplayUUID: String? = nil,
         selectedDisplayName: String? = nil,
         hasLaunchedBefore: Bool = false,
-        hasConfirmedSystemAudioPermission: Bool = false
+        hasConfirmedSystemAudioPermission: Bool = false,
+        hardwareMusicSyncActive: Bool = false
     ) {
         self.mode = mode
         self.color = color
@@ -464,6 +466,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.selectedDisplayName = selectedDisplayName
         self.hasLaunchedBefore = hasLaunchedBefore
         self.hasConfirmedSystemAudioPermission = hasConfirmedSystemAudioPermission
+        self.hardwareMusicSyncActive = hardwareMusicSyncActive
     }
 
     public static let `default` = AppSettings()
@@ -527,5 +530,6 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.selectedDisplayName = try c.decodeIfPresent(String.self, forKey: .selectedDisplayName) ?? defaults.selectedDisplayName
         self.hasLaunchedBefore = try c.decodeIfPresent(Bool.self, forKey: .hasLaunchedBefore) ?? defaults.hasLaunchedBefore
         self.hasConfirmedSystemAudioPermission = try c.decodeIfPresent(Bool.self, forKey: .hasConfirmedSystemAudioPermission) ?? defaults.hasConfirmedSystemAudioPermission
+        self.hardwareMusicSyncActive = try c.decodeIfPresent(Bool.self, forKey: .hardwareMusicSyncActive) ?? defaults.hardwareMusicSyncActive
     }
 }

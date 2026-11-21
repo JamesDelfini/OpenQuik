@@ -19,10 +19,20 @@ public final class OpenDXSession {
     public internal(set) var hardwareState = HardwareModeState()
     public internal(set) var isReadingDeviceInfo: Bool = false
     public internal(set) var deviceInfoStatus: String?
+    public internal(set) var shouldOpenMainWindowOnLaunch: Bool = false
+    public internal(set) var launchAtLoginStatus: LaunchAtLoginStatus = .disabled
+    public internal(set) var launchAtLoginMessage: String?
+    public internal(set) var isSystemAsleep: Bool = false
 
     internal let environment: PlatformEnvironment
     internal let musicSyncEngine = MusicSyncEngine()
     internal let screenSyncState = ScreenSyncState()
+    internal var isLifecycleObserving: Bool = false
+    internal var isTerminating: Bool = false
+    internal var pendingDeviceMusicAutoResume: Bool = false
+    internal var preSleepSnapshot: PreSleepSnapshot?
+    internal var sleepSuspendedStreaming: Bool = false
+    internal var isStreamingActivityAsserted: Bool = false
     internal let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
     internal var sequence = SequenceGenerator()
     private var renderers: [LightingMode: any ModeRenderer] = [
@@ -33,7 +43,9 @@ public final class OpenDXSession {
     private var elapsedTime: Double = 0
     private var lastTickTime: TimeInterval?
     private var orientationTestUntil: TimeInterval?
-    internal var streamingPauseCount: Int = 0
+    internal var streamingPauseCount: Int = 0 {
+        didSet { updateStreamingActivityAssertion() }
+    }
     internal var isStreamingPaused: Bool { streamingPauseCount > 0 }
     internal var isWriteInFlight: Bool = false
     private var lastSentOutput: [UInt8]?
@@ -70,6 +82,7 @@ public final class OpenDXSession {
         self.settings = loaded
         self.previewColors = Array(repeating: .black, count: loaded.clampedLEDCount)
         self.attachedDevices = environment.controllerTransport.attachedDevices
+        self.launchAtLoginStatus = environment.systemLifecycle.launchAtLoginStatus
 
         let rxLock = self.rxBuffer
         environment.controllerTransport.setEventHandler { [weak self] event in
@@ -99,6 +112,7 @@ public final class OpenDXSession {
         }
 
         configureScreenSync()
+        configureLifecycle()
     }
 
     private nonisolated static func appendRX(_ bytes: [UInt8], to lock: OSAllocatedUnfairLock<[UInt8]>) {
@@ -181,18 +195,14 @@ public final class OpenDXSession {
     public func startRenderLoop() {
         isRenderLoopRunning = true
         rescheduleRenderTimer()
-        if connectionState.isConnected {
-            environment.systemLifecycle.beginStreamingActivity(
-                reason: "Streaming real-time LED frames to USB controller"
-            )
-        }
+        updateStreamingActivityAssertion()
     }
 
     public func stopRenderLoop() {
         isRenderLoopRunning = false
         renderTimerToken?.cancel()
         renderTimerToken = nil
-        environment.systemLifecycle.endStreamingActivity()
+        updateStreamingActivityAssertion()
     }
 
     private func rescheduleRenderTimer() {
@@ -226,6 +236,8 @@ public final class OpenDXSession {
             hardwareState.previousMode = settings.mode
         }
         settings.mode = mode
+        settings.hardwareMusicSyncActive = false
+        pendingDeviceMusicAutoResume = false
         invalidateFrameCache()
         scheduleSettingsSave()
     }
@@ -350,6 +362,13 @@ public final class OpenDXSession {
 
     public func renderTick() async {
         let now = environment.clock.now
+        let n = settings.clampedLEDCount
+        if isSystemAsleep || isTerminating {
+            previewColors = Array(repeating: .black, count: n)
+            lastTickTime = now
+            return
+        }
+
         let dt: Double
         if let last = lastTickTime {
             dt = min(0.25, max(0, now - last))
@@ -359,7 +378,6 @@ public final class OpenDXSession {
         lastTickTime = now
         elapsedTime += dt
 
-        let n = settings.clampedLEDCount
         var overrideActive = false
         let rawColors: [LEDColor]
         if let until = orientationTestUntil {
