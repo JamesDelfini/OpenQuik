@@ -234,14 +234,14 @@ public final class OpenDXSession {
         }
     }
 
-    internal func tryWithSerializedWireWrite<T>(_ body: () async throws -> T) async rethrows -> T? {
+    internal func tryWithSerializedWireWrite<T>(_ body: @MainActor () async throws -> T) async rethrows -> T? {
         guard !isWriteInFlight else { return nil }
         isWriteInFlight = true
         defer { releaseWriteGate() }
         return try await body()
     }
 
-    internal func withSerializedWireWrite<T>(_ body: () async throws -> T) async rethrows -> T {
+    internal func withSerializedWireWrite<T>(_ body: @MainActor () async throws -> T) async rethrows -> T {
         await acquireWriteGate()
         defer { releaseWriteGate() }
         return try await body()

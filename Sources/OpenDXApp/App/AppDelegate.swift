@@ -9,6 +9,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: MainWindowController?
     private var statusItemController: StatusItemController?
     private var hasStartedTermination = false
+    private var hasRepliedToTermination = false
 
     override init() {
         let environment = ProductionEnvironmentFactory.makeEnvironment()
@@ -48,27 +49,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .terminateLater
         }
         hasStartedTermination = true
+        hasRepliedToTermination = false
 
-        var didReply = false
-        let completeTermination: @MainActor () -> Void = {
-            guard !didReply else { return }
-            didReply = true
-            sender.reply(toApplicationShouldTerminate: true)
-        }
-
-        let timeoutTask = Task { @MainActor in
+        let timeoutTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(Self.terminationFlushTimeoutMilliseconds))
             guard !Task.isCancelled else { return }
-            completeTermination()
+            self?.completeTermination(for: sender)
         }
 
         Task { @MainActor [weak self] in
             await self?.session.prepareForTermination()
             timeoutTask.cancel()
-            completeTermination()
+            self?.completeTermination(for: sender)
         }
 
         return .terminateLater
+    }
+
+    private func completeTermination(for sender: NSApplication) {
+        guard !hasRepliedToTermination else { return }
+        hasRepliedToTermination = true
+        sender.reply(toApplicationShouldTerminate: true)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

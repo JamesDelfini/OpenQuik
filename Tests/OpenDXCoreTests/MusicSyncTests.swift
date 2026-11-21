@@ -154,7 +154,7 @@ struct MusicSyncTests {
     @Test("Music sensitivity (10–200) scales intensity monotonically and Rainbow colors replaces solid musicColor")
     func sensitivityScalingAndRainbowToggle() async throws {
         // Test sensitivity on a moderate-level tone below clipping
-        let makeLitEnergy: (Int) async -> Int = { sens in
+        func makeLitEnergy(_ sens: Int) async -> Int {
             let harness = TestHarness()
             let session = harness.makeSession()
             session.setLEDCount(10)
