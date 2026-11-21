@@ -1,6 +1,6 @@
 # OpenDX Remastered — Native macOS Port (v1)
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -222,3 +222,7 @@ Build **OpenDX Remastered**, a standalone native macOS application written in Sw
 - **App Display Name**: Currently set to **OpenDX Remastered**; the user may finalize or rename the display branding later, so user-facing brand strings should be centralized in one configuration location for easy renaming.
 - **macOS TCC Permission Retention**: macOS binds Screen Recording and System Audio Recording permissions to the `.app` bundle identifier and code signature. Rebuilding with an ad-hoc signature (`codesign -s -`) changes the code hash and may require re-granting permissions; the build script should prefer a persistent local development or self-signed certificate when available and document this clearly.
 - **Notes Saved for Phase 2 (Music Sync Dimming Prototype)**: Analysis of the reference OpenDX music visualizer shows why lights stay overly bright during quieter passages: the auto-gain peak tracker decays down to a `0.12` floor (boosting quiet passages back up), `Spectrum` uses a mild `v ** 1.5` power curve with slow release, `Bass pulse` and `Beat flash` apply permanent `4–5%` non-zero floors (which appear much brighter on linear-PWM WS2812 LEDs), and `finalize` outputs linear RGB without perceptual LED gamma. These findings are intentionally left untouched in v1 for 1:1 parity and will guide the Phase 2 dimming prototype.
+
+## Comments
+
+- Resolved on integration branch `feat/macos-native-port` (`fb06003`). All 7 tickets implemented, code-reviewed along both Standards and Spec axes, fixed, and verified (102/102 tests passing across 7 suites, 0 warnings, signed release `dist/OpenDXRemastered.app` verified).
