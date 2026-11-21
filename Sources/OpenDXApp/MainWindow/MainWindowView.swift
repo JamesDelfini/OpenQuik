@@ -228,17 +228,9 @@ struct MainWindowView: View {
         case .staticColor:
             StaticColorPanelView(session: session)
         case .gradient:
-            PlaceholderPanelView(
-                title: "Gradient",
-                systemImage: "rectangle.fill.on.rectangle.angled.fill",
-                description: "2-color and 3-color flowing gradients will appear here."
-            )
+            GradientPanelView(session: session)
         case .effects:
-            PlaceholderPanelView(
-                title: "Effects",
-                systemImage: "sparkles",
-                description: "All 17 OpenDX software lighting effects will appear here."
-            )
+            EffectsPanelView(session: session)
         case .music:
             PlaceholderPanelView(
                 title: "Music Sync",
@@ -252,17 +244,9 @@ struct MainWindowView: View {
                 description: "ScreenCaptureKit ambilight and perimeter LED layout editor will appear here."
             )
         case .hardware:
-            PlaceholderPanelView(
-                title: "Hardware Modes",
-                systemImage: "cpu",
-                description: "Direct controller onboard effects and hardware tuning will appear here."
-            )
+            HardwarePanelView(session: session)
         case .settings:
-            PlaceholderPanelView(
-                title: "Settings & Diagnostics",
-                systemImage: "gearshape",
-                description: "Global strip settings, macOS lifecycle options, and protocol debug log will appear here."
-            )
+            SettingsPanelView(session: session)
         }
     }
 }
