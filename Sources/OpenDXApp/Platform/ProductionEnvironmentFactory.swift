@@ -5,7 +5,7 @@ enum ProductionEnvironmentFactory {
     static func makeEnvironment() -> PlatformEnvironment {
         PlatformEnvironment(
             controllerTransport: NativeUSBControllerTransportAdapter(),
-            audioCapture: PlaceholderAudioCaptureAdapter(),
+            audioCapture: NativeAudioCaptureAdapter(),
             screenCapture: PlaceholderScreenCaptureAdapter(),
             systemLifecycle: PlaceholderSystemLifecycleAdapter(),
             settingsStore: UserDefaultsSettingsStore(),

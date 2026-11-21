@@ -13,15 +13,17 @@ public final class OpenDXSession {
     public internal(set) var stats = TelemetryStats()
     public internal(set) var debugLog: [DebugLogEntry] = []
     public internal(set) var statusMessage: String?
-    public private(set) var isMusicCaptureRunning: Bool = false
+    public internal(set) var isMusicCaptureRunning: Bool = false
+    public internal(set) var musicSyncStatus: MusicSyncStatus = .stopped
     public private(set) var isScreenCaptureRunning: Bool = false
     public internal(set) var hardwareState = HardwareModeState()
     public internal(set) var isReadingDeviceInfo: Bool = false
     public internal(set) var deviceInfoStatus: String?
 
-    let environment: PlatformEnvironment
-    let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
-    var sequence = SequenceGenerator()
+    internal let environment: PlatformEnvironment
+    internal let musicSyncEngine = MusicSyncEngine()
+    internal let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
+    internal var sequence = SequenceGenerator()
     private var renderers: [LightingMode: any ModeRenderer] = [
         .staticColor: StaticColorRenderer(),
         .gradient: GradientRenderer(),
@@ -30,9 +32,9 @@ public final class OpenDXSession {
     private var elapsedTime: Double = 0
     private var lastTickTime: TimeInterval?
     private var orientationTestUntil: TimeInterval?
-    var streamingPauseCount: Int = 0
-    var isStreamingPaused: Bool { streamingPauseCount > 0 }
-    private var isWriteInFlight: Bool = false
+    internal var streamingPauseCount: Int = 0
+    internal var isStreamingPaused: Bool { streamingPauseCount > 0 }
+    internal var isWriteInFlight: Bool = false
     private var lastSentOutput: [UInt8]?
     private var lastSendTime: TimeInterval = 0
     private var sendGeneration: UInt64 = 0
@@ -105,12 +107,12 @@ public final class OpenDXSession {
         }
     }
 
-    func invalidateFrameCache() {
+    internal func invalidateFrameCache() {
         lastSentOutput = nil
         sendGeneration &+= 1
     }
 
-    func scheduleSettingsSave() {
+    internal func scheduleSettingsSave() {
         saveDebounceToken?.cancel()
         let snapshot = settings
         let store = environment.settingsStore
@@ -301,17 +303,6 @@ public final class OpenDXSession {
         setStaticColor(swatch.color)
     }
 
-    public func startMusicSync() async {
-        settings.mode = .music
-        isMusicCaptureRunning = true
-        scheduleSettingsSave()
-    }
-
-    public func stopMusicSync() async {
-        await environment.audioCapture.stopCapture()
-        isMusicCaptureRunning = false
-    }
-
     public func startScreenSync() async {
         settings.mode = .screen
         isScreenCaptureRunning = true
@@ -342,7 +333,9 @@ public final class OpenDXSession {
             return Array(repeating: settings.grad1, count: context.ledCount)
         case .effects:
             return Array(repeating: settings.eff1, count: context.ledCount)
-        case .music, .screen, .hardware:
+        case .music:
+            return renderMusicColors(context: context)
+        case .screen, .hardware:
             return Array(repeating: .black, count: context.ledCount)
         }
     }
@@ -406,8 +399,12 @@ public final class OpenDXSession {
 
         guard let device = connectionState.connectedDevice,
               !isStreamingPaused,
-              !isWriteInFlight,
-              (settings.mode != .hardware || overrideActive) else {
+              !isWriteInFlight else {
+            return
+        }
+
+        if settings.mode == .hardware && !overrideActive {
+            await tickMusicHardwareFeedIfNeeded(now: now)
             return
         }
 

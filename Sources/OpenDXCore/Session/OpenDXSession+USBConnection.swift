@@ -284,6 +284,9 @@ extension OpenDXSession {
         sentFramesInWindow = 0
         fpsWindowStart = nil
         consecutiveWriteErrors = 0
+        if musicSyncStatus.isControllerMicActive {
+            musicSyncStatus = .stopped
+        }
         invalidateFrameCache()
         environment.systemLifecycle.endStreamingActivity()
         statusMessage = newMessage

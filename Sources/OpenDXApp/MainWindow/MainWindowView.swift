@@ -232,11 +232,7 @@ struct MainWindowView: View {
         case .effects:
             EffectsPanelView(session: session)
         case .music:
-            PlaceholderPanelView(
-                title: "Music Sync",
-                systemImage: "music.note",
-                description: "Native macOS Core Audio Process Tap & microphone music sync will appear here."
-            )
+            MusicPanelView(session: session)
         case .screenSync:
             PlaceholderPanelView(
                 title: "Screen Sync",

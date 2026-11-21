@@ -165,25 +165,37 @@ struct MenuBarPopoverView: View {
             }
 
             // Contextual Quick Start/Stop for Music Sync & Screen Sync
-            if session.settings.mode == .music {
-                Button {
-                    Task {
-                        if session.isMusicCaptureRunning {
-                            await session.stopMusicSync()
-                        } else {
-                            await session.startMusicSync()
+            if session.settings.mode == .music || session.isMusicSyncActive {
+                VStack(alignment: .leading, spacing: 6) {
+                    Button {
+                        Task {
+                            if session.isMusicSyncActive {
+                                await session.stopMusicSync()
+                            } else {
+                                await session.startMusicSync(userInitiated: true)
+                            }
                         }
+                    } label: {
+                        Label(
+                            session.isMusicSyncActive ? "Stop Music Sync" : "Start Music Sync",
+                            systemImage: session.isMusicSyncActive ? "stop.fill" : "play.fill"
+                        )
+                        .frame(maxWidth: .infinity)
                     }
-                } label: {
-                    Label(
-                        session.isMusicCaptureRunning ? "Stop Music Sync" : "Start Music Sync",
-                        systemImage: session.isMusicCaptureRunning ? "stop.fill" : "play.fill"
-                    )
-                    .frame(maxWidth: .infinity)
+                    .buttonStyle(.borderedProminent)
+                    .tint(session.isMusicSyncActive ? .red : .accentColor)
+                    .controlSize(.small)
+
+                    switch session.musicSyncStatus {
+                    case let .permissionDenied(_, message), let .unavailable(message):
+                        Text(message)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    case .stopped, .listening, .controllerMicActive:
+                        EmptyView()
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(session.isMusicCaptureRunning ? .red : .accentColor)
-                .controlSize(.small)
             } else if session.settings.mode == .screen {
                 Button {
                     Task {

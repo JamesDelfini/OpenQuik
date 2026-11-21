@@ -346,10 +346,93 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
 }
 
 final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
-    func authorizationStatus(for source: AudioInputKind) -> PermissionStatus { .notDetermined }
-    func requestAuthorization(for source: AudioInputKind) async -> Bool { false }
-    func startCapture(source: AudioInputKind, handler: @escaping @Sendable (AudioPCMChunk) -> Void) async throws {}
-    func stopCapture() async {}
+    private struct State {
+        var authStatuses: [AudioInputKind: PermissionStatus] = [
+            .systemAudio: .unknown,
+            .microphone: .authorized
+        ]
+        var requestResults: [AudioInputKind: Bool] = [
+            .systemAudio: true,
+            .microphone: true
+        ]
+        var startError: (any Error)?
+        var activeSource: AudioInputKind?
+        var activeHandler: (@Sendable (AudioPCMChunk) -> Void)?
+        var startedSources: [AudioInputKind] = []
+        var authorizationRequests: [AudioInputKind] = []
+        var stopCount: Int = 0
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var activeSource: AudioInputKind? {
+        state.withLock { $0.activeSource }
+    }
+
+    var startedSources: [AudioInputKind] {
+        state.withLock { $0.startedSources }
+    }
+
+    var authorizationRequests: [AudioInputKind] {
+        state.withLock { $0.authorizationRequests }
+    }
+
+    var stopCount: Int {
+        state.withLock { $0.stopCount }
+    }
+
+    func setAuthorizationStatus(_ status: PermissionStatus, for source: AudioInputKind) {
+        state.withLock { $0.authStatuses[source] = status }
+    }
+
+    func setRequestAuthorizationResult(_ granted: Bool, for source: AudioInputKind) {
+        state.withLock { $0.requestResults[source] = granted }
+    }
+
+    func setStartError(_ error: (any Error)?) {
+        state.withLock { $0.startError = error }
+    }
+
+    func pushPCM(_ chunk: AudioPCMChunk) {
+        let handler = state.withLock { $0.activeHandler }
+        handler?(chunk)
+    }
+
+    func authorizationStatus(for source: AudioInputKind) -> PermissionStatus {
+        state.withLock { $0.authStatuses[source] ?? .notDetermined }
+    }
+
+    func requestAuthorization(for source: AudioInputKind) async -> Bool {
+        state.withLock { s -> Bool in
+            s.authorizationRequests.append(source)
+            let granted = s.requestResults[source] ?? false
+            s.authStatuses[source] = granted ? .authorized : .denied
+            return granted
+        }
+    }
+
+    func startCapture(source: AudioInputKind, handler: @escaping @Sendable (AudioPCMChunk) -> Void) async throws {
+        let errorToThrow: (any Error)? = state.withLock { s in
+            if let err = s.startError {
+                return err
+            }
+            s.activeSource = source
+            s.activeHandler = handler
+            s.startedSources.append(source)
+            return nil
+        }
+        if let errorToThrow {
+            throw errorToThrow
+        }
+    }
+
+    func stopCapture() async {
+        state.withLock { s in
+            s.activeSource = nil
+            s.activeHandler = nil
+            s.stopCount += 1
+        }
+    }
 }
 
 final class FakeScreenCapture: ScreenCaptureAdapter, Sendable {
