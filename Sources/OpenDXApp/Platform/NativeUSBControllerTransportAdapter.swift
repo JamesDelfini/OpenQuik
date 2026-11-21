@@ -17,14 +17,14 @@ final class NativeUSBControllerTransportAdapter: ControllerTransportAdapter, @un
     private var lastEmittedDevices: [USBDeviceDescriptor]?
 
     private let coordinationQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.usb.coordination",
+        label: "\(AppBranding.bundleIdentifier).usb.coordination",
         qos: .userInitiated
     )
 
     init() {
         hidTransport.setCallbacks(
             onDevicesChanged: { [weak self] devices in
-                self?.updateHIDDevices(devices)
+                self?.updateDevices(devices, for: .hid)
             },
             onInputReport: { [weak self] report in
                 self?.emit(.receivedHIDInputReport(report))
@@ -36,7 +36,7 @@ final class NativeUSBControllerTransportAdapter: ControllerTransportAdapter, @un
 
         serialTransport.setCallbacks(
             onDevicesChanged: { [weak self] devices in
-                self?.updateSerialDevices(devices)
+                self?.updateDevices(devices, for: .serial)
             },
             onReceivedBytes: { [weak self] bytes in
                 self?.emit(.receivedSerialBytes(bytes))
@@ -150,23 +150,14 @@ final class NativeUSBControllerTransportAdapter: ControllerTransportAdapter, @un
         try await serialTransport.sendSerialBytes(bytes)
     }
 
-    private func updateHIDDevices(_ devices: [USBDeviceDescriptor]) {
+    private func updateDevices(_ devices: [USBDeviceDescriptor], for kind: ConnectionType) {
         let emission: ([USBDeviceDescriptor], (@Sendable (ControllerTransportEvent) -> Void)?)? = lock.withLockUnchecked {
-            self.hidDevices = devices
-            guard !self.isCoalescingStartup else { return nil }
-            let merged = self.hidDevices + self.serialDevices
-            guard self.lastEmittedDevices != merged else { return nil }
-            self.lastEmittedDevices = merged
-            return (merged, self.eventHandler)
-        }
-        if let (merged, handler) = emission {
-            handler?(.devicesChanged(merged))
-        }
-    }
-
-    private func updateSerialDevices(_ devices: [USBDeviceDescriptor]) {
-        let emission: ([USBDeviceDescriptor], (@Sendable (ControllerTransportEvent) -> Void)?)? = lock.withLockUnchecked {
-            self.serialDevices = devices
+            switch kind {
+            case .hid:
+                self.hidDevices = devices
+            case .serial:
+                self.serialDevices = devices
+            }
             guard !self.isCoalescingStartup else { return nil }
             let merged = self.hidDevices + self.serialDevices
             guard self.lastEmittedDevices != merged else { return nil }

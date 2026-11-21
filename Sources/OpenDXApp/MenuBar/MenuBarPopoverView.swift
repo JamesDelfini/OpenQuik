@@ -24,9 +24,7 @@ struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 14) {
             // Header & connection pill
             HStack(spacing: 8) {
-                Circle()
-                    .fill(statusDotColor)
-                    .frame(width: 8, height: 8)
+                ConnectionStatusDot(connectionState: session.connectionState)
                 VStack(alignment: .leading, spacing: 1) {
                     Text(AppBranding.displayName)
                         .font(.subheadline.weight(.semibold))
@@ -37,18 +35,7 @@ struct MenuBarPopoverView: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button(connectButtonTitle) {
-                    Task {
-                        if session.connectionState.isConnected {
-                            await session.disconnect()
-                        } else {
-                            await session.connectPreferredDevice()
-                        }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(isConnecting || (!session.connectionState.isConnected && session.attachedDevices.isEmpty))
+                ConnectionActionButton(session: session)
             }
 
             if session.attachedDevices.count > 1 {
@@ -57,26 +44,7 @@ struct MenuBarPopoverView: View {
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Menu {
-                        ForEach(session.attachedDevices) { device in
-                            Button {
-                                Task { try? await session.connect(to: device) }
-                            } label: {
-                                HStack {
-                                    Text(device.menuLabel(among: session.attachedDevices))
-                                    if session.connectionState.connectedDevice?.id == device.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                        if session.connectionState.isConnected {
-                            Divider()
-                            Button("Disconnect", role: .destructive) {
-                                Task { await session.disconnect() }
-                            }
-                        }
-                    } label: {
+                    DeviceSwitcherMenu(session: session) {
                         HStack(spacing: 4) {
                             Text(activeControllerMenuTitle)
                                 .font(.caption)
@@ -88,7 +56,6 @@ struct MenuBarPopoverView: View {
                     }
                     .menuStyle(.borderedButton)
                     .controlSize(.small)
-                    .disabled(isConnecting)
                 }
             }
 
@@ -164,69 +131,14 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            // Contextual Quick Start/Stop for Music Sync & Screen Sync
-            if session.settings.mode == .music || session.isMusicSyncActive {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        Task {
-                            if session.isMusicSyncActive {
-                                await session.stopMusicSync()
-                            } else {
-                                await session.startMusicSync(userInitiated: true)
-                            }
-                        }
-                    } label: {
-                        Label(
-                            session.isMusicSyncActive ? "Stop Music Sync" : "Start Music Sync",
-                            systemImage: session.isMusicSyncActive ? "stop.fill" : "play.fill"
-                        )
-                        .frame(maxWidth: .infinity)
+            // Quick Start/Stop for Music Sync & Screen Sync (independent, never mutually exclusive)
+            if showMusicQuickControl || showScreenQuickControl {
+                VStack(alignment: .leading, spacing: 8) {
+                    if showMusicQuickControl {
+                        musicQuickControl
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(session.isMusicSyncActive ? .red : .accentColor)
-                    .controlSize(.small)
-
-                    switch session.musicSyncStatus {
-                    case let .permissionDenied(_, message), let .unavailable(message):
-                        Text(message)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    case .stopped, .listening, .controllerMicActive:
-                        EmptyView()
-                    }
-                }
-            } else if session.settings.mode == .screen {
-                VStack(alignment: .leading, spacing: 6) {
-                    Button {
-                        Task {
-                            if session.isScreenCaptureRunning {
-                                await session.stopScreenSync()
-                            } else {
-                                await session.startScreenSync()
-                            }
-                        }
-                    } label: {
-                        Label(
-                            session.isScreenCaptureRunning ? "Stop Screen Sync" : "Start Screen Sync",
-                            systemImage: session.isScreenCaptureRunning ? "stop.fill" : "play.fill"
-                        )
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(session.isScreenCaptureRunning ? .red : .accentColor)
-                    .controlSize(.small)
-
-                    if let error = session.screenSyncError {
-                        Text(error)
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .lineLimit(2)
-                    } else if session.isScreenCaptureRunning {
-                        Text(session.screenSyncStatus)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                    if showScreenQuickControl {
+                        screenQuickControl
                     }
                 }
             }
@@ -256,16 +168,79 @@ struct MenuBarPopoverView: View {
         .preferredColorScheme(.dark)
     }
 
-    private var isConnecting: Bool {
-        if case .connecting = session.connectionState { return true }
-        return false
+    private var showMusicQuickControl: Bool {
+        session.settings.mode == .music || session.isMusicSyncActive
     }
 
-    private var connectButtonTitle: String {
-        switch session.connectionState {
-        case .connected: return "Disconnect"
-        case .connecting: return "Connecting…"
-        case .disconnected: return "Connect"
+    private var showScreenQuickControl: Bool {
+        session.settings.mode == .screen || session.isScreenCaptureRunning
+    }
+
+    private var musicQuickControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Task {
+                    if session.isMusicSyncActive {
+                        await session.stopMusicSync()
+                    } else {
+                        await session.startMusicSync(userInitiated: true)
+                    }
+                }
+            } label: {
+                Label(
+                    session.isMusicSyncActive ? "Stop Music Sync" : "Start Music Sync",
+                    systemImage: session.isMusicSyncActive ? "stop.fill" : "play.fill"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(session.isMusicSyncActive ? .red : .accentColor)
+            .controlSize(.small)
+
+            switch session.musicSyncStatus {
+            case let .permissionDenied(_, message), let .unavailable(message):
+                Text(message)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            case .stopped, .listening, .controllerMicActive:
+                EmptyView()
+            }
+        }
+    }
+
+    private var screenQuickControl: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Task {
+                    if session.isScreenCaptureRunning {
+                        await session.stopScreenSync()
+                    } else {
+                        await session.startScreenSync()
+                    }
+                }
+            } label: {
+                Label(
+                    session.isScreenCaptureRunning ? "Stop Screen Sync" : "Start Screen Sync",
+                    systemImage: session.isScreenCaptureRunning ? "stop.fill" : "play.fill"
+                )
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(session.isScreenCaptureRunning ? .red : .accentColor)
+            .controlSize(.small)
+
+            if let error = session.screenSyncError {
+                Text(error)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+            } else if session.isScreenCaptureRunning {
+                Text(session.screenSyncStatus)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         }
     }
 
@@ -274,14 +249,6 @@ struct MenuBarPopoverView: View {
             return active.menuLabel(among: session.attachedDevices)
         }
         return "Select controller…"
-    }
-
-    private var statusDotColor: Color {
-        switch session.connectionState {
-        case .connected: return .green
-        case .connecting: return .orange
-        case .disconnected: return .gray
-        }
     }
 
     private var connectionSubtitle: String {

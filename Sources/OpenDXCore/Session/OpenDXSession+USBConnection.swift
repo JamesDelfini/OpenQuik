@@ -74,13 +74,35 @@ public extension OpenDXSession {
         streamingPauseCount += 1
         defer { streamingPauseCount = max(0, streamingPauseCount - 1) }
 
-        rxBuffer.withLock { $0.removeAll(keepingCapacity: true) }
-        let reqFrame = WireProtocol.rbFrame(action: .readDeviceInfo, seq: sequence.next())
-        let reqSeq = reqFrame[3]
+        enum DeviceInfoSendOutcome {
+            case aborted
+            case sent(UInt8)
+            case failed(any Error)
+        }
 
-        do {
-            try await sendWireFrame(reqFrame, to: device)
-        } catch {
+        let sendOutcome: DeviceInfoSendOutcome = await withSerializedWireWrite {
+            guard connectionGeneration == capturedGeneration,
+                  connectionState.connectedDevice?.id == device.id else {
+                return .aborted
+            }
+            rxBuffer.withLock { $0.removeAll(keepingCapacity: true) }
+            let reqFrame = WireProtocol.rbFrame(action: .readDeviceInfo, seq: sequence.next())
+            let seq = reqFrame[3]
+            do {
+                try await sendWireFrame(reqFrame, to: device)
+                return .sent(seq)
+            } catch {
+                return .failed(error)
+            }
+        }
+
+        let reqSeq: UInt8
+        switch sendOutcome {
+        case .aborted:
+            return nil
+        case let .sent(seq):
+            reqSeq = seq
+        case let .failed(error):
             await handleWriteError(error, for: device)
             return nil
         }

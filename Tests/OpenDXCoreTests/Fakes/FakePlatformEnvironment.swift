@@ -36,20 +36,36 @@ final class FakeClock: ClockAdapter, Sendable {
 
     private struct State {
         var now: TimeInterval
+        var wallClock: TimeInterval
         var nextID: UInt64 = 1
         var recordedSleepsMilliseconds: [Int] = []
         var oneShotTimers: [ScheduledItem] = []
         var repeatingIntervalsMilliseconds: [Int] = []
+        var activeRepeatingID: UInt64?
+        var activeRepeatingAction: (@Sendable () -> Void)?
     }
 
     private let state: OSAllocatedUnfairLock<State>
 
-    init(initialTime: TimeInterval = 100.0) {
-        self.state = OSAllocatedUnfairLock(initialState: State(now: initialTime))
+    init(
+        initialTime: TimeInterval = 100.0,
+        initialWallClock: TimeInterval = 1_735_689_600.0
+    ) {
+        self.state = OSAllocatedUnfairLock(
+            initialState: State(now: initialTime, wallClock: initialWallClock)
+        )
     }
 
     var now: TimeInterval {
         state.withLock { $0.now }
+    }
+
+    func wallClockNow() -> TimeInterval {
+        state.withLock { $0.wallClock }
+    }
+
+    func setWallClock(_ timestamp: TimeInterval) {
+        state.withLock { $0.wallClock = timestamp }
     }
 
     var recordedSleepsMilliseconds: [Int] {
@@ -60,6 +76,11 @@ final class FakeClock: ClockAdapter, Sendable {
         state.withLock { $0.repeatingIntervalsMilliseconds }
     }
 
+    func fireRepeatingTick() {
+        let action = state.withLock { $0.activeRepeatingAction }
+        action?()
+    }
+
     func clearRecordedSleeps() {
         state.withLock { $0.recordedSleepsMilliseconds.removeAll() }
     }
@@ -67,6 +88,7 @@ final class FakeClock: ClockAdapter, Sendable {
     func advance(by seconds: TimeInterval) {
         let dueActions: [@Sendable () -> Void] = state.withLock { s in
             s.now += seconds
+            s.wallClock += seconds
             var ready: [@Sendable () -> Void] = []
             var remaining: [ScheduledItem] = []
             for item in s.oneShotTimers {
@@ -97,10 +119,22 @@ final class FakeClock: ClockAdapter, Sendable {
         intervalMilliseconds: Int,
         action: @escaping @Sendable () -> Void
     ) -> any CancellableToken {
-        state.withLock { s in
+        let tokenID = state.withLock { s -> UInt64 in
+            let id = s.nextID
+            s.nextID += 1
             s.repeatingIntervalsMilliseconds.append(intervalMilliseconds)
+            s.activeRepeatingID = id
+            s.activeRepeatingAction = action
+            return id
         }
-        return FakeCancellableToken()
+        return FakeCancellableToken { [weak self] in
+            self?.state.withLock { s in
+                if s.activeRepeatingID == tokenID {
+                    s.activeRepeatingID = nil
+                    s.activeRepeatingAction = nil
+                }
+            }
+        }
     }
 
     func scheduleOnce(
@@ -690,14 +724,15 @@ struct TestHarness {
     init(
         devices: [USBDeviceDescriptor] = [],
         initialSettingsData: Data? = nil,
-        initialTime: TimeInterval = 100.0
+        initialTime: TimeInterval = 100.0,
+        initialWallClock: TimeInterval = 1_735_689_600.0
     ) {
         self.transport = FakeControllerTransport(devices: devices)
         self.audio = FakeAudioCapture()
         self.screen = FakeScreenCapture()
         self.lifecycle = FakeSystemLifecycle()
         self.store = FakeSettingsStore(initialData: initialSettingsData)
-        self.clock = FakeClock(initialTime: initialTime)
+        self.clock = FakeClock(initialTime: initialTime, initialWallClock: initialWallClock)
         self.environment = PlatformEnvironment(
             controllerTransport: transport,
             audioCapture: audio,

@@ -65,11 +65,11 @@ final class IOKitHIDTransport: @unchecked Sendable {
     private var onDisconnected: (@Sendable (String, String?) -> Void)?
 
     private let eventQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.hid.events",
+        label: "\(AppBranding.bundleIdentifier).hid.events",
         qos: .userInitiated
     )
     private let writeQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.hid.write",
+        label: "\(AppBranding.bundleIdentifier).hid.write",
         qos: .userInteractive
     )
 

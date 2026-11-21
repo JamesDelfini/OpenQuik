@@ -42,15 +42,15 @@ final class POSIXSerialTransport: @unchecked Sendable {
     private var onDisconnected: (@Sendable (String, String?) -> Void)?
 
     private let eventQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.serial.events",
+        label: "\(AppBranding.bundleIdentifier).serial.events",
         qos: .userInitiated
     )
     private let ioQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.serial.io",
+        label: "\(AppBranding.bundleIdentifier).serial.io",
         qos: .userInitiated
     )
     private let writeQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.serial.write",
+        label: "\(AppBranding.bundleIdentifier).serial.write",
         qos: .userInteractive
     )
 

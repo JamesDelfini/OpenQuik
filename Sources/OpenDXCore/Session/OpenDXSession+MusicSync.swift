@@ -77,37 +77,6 @@ public struct MusicCompatibilityHint: Equatable, Sendable {
     }
 }
 
-@MainActor
-internal final class MusicSyncEngine {
-    let audioBuffer = AudioSampleRingBuffer(capacity: MusicDSP.fftSize)
-    let dsp = MusicDSP()
-    let renderer = MusicSyncRenderer()
-    var scratchSamples = [Float](repeating: 0, count: MusicDSP.fftSize)
-    var computerRhythmFeedPeak: Double = 0.2
-    var lastComputerRhythmFeedTime: TimeInterval?
-
-    func resetForCaptureStart(now: TimeInterval) {
-        audioBuffer.reset()
-        dsp.reset()
-        renderer.reset()
-        computerRhythmFeedPeak = 0.2
-        lastComputerRhythmFeedTime = now
-    }
-
-    func resetStopped() {
-        audioBuffer.reset()
-        dsp.reset()
-        renderer.reset()
-        computerRhythmFeedPeak = 0.2
-        lastComputerRhythmFeedTime = nil
-    }
-
-    func updateSpectrumFromLatestSamples() {
-        let sampleRate = audioBuffer.snapshot(into: &scratchSamples)
-        dsp.process(samples: scratchSamples, sampleRate: sampleRate)
-    }
-}
-
 extension OpenDXSession {
     public var isMusicSyncActive: Bool {
         isMusicCaptureRunning || musicSyncStatus.isControllerMicActive
@@ -253,7 +222,7 @@ extension OpenDXSession {
         settings.mode = .hardware
         settings.hardwareMusicSyncActive = true
         pendingDeviceMusicAutoResume = false
-        musicSyncEngine.resetStopped()
+        renderKernel.resetMusicStopped()
         await sendControllerMusicEffect(index: idx)
         musicSyncStatus = .controllerMicActive(effectIndex: idx)
         statusMessage = nil
@@ -277,7 +246,7 @@ extension OpenDXSession {
         await environment.audioCapture.stopCapture()
         isMusicCaptureRunning = false
         musicSyncStatus = .stopped
-        musicSyncEngine.resetStopped()
+        renderKernel.resetMusicStopped()
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
         if settings.mode == .hardware {
@@ -291,7 +260,7 @@ extension OpenDXSession {
         await environment.audioCapture.stopCapture()
         isMusicCaptureRunning = false
         musicSyncStatus = .stopped
-        musicSyncEngine.resetStopped()
+        renderKernel.resetMusicStopped()
     }
 
     private static let systemAudioPermissionMessage =
@@ -346,8 +315,8 @@ extension OpenDXSession {
             }
         }
 
-        musicSyncEngine.resetForCaptureStart(now: environment.clock.now)
-        let ringBuffer = musicSyncEngine.audioBuffer
+        renderKernel.resetMusicForCaptureStart(now: environment.clock.now)
+        let ringBuffer = renderKernel.audioBuffer
 
         do {
             try await environment.audioCapture.startCapture(source: inputKind) { chunk in
@@ -394,42 +363,47 @@ extension OpenDXSession {
         scheduleSettingsSave()
     }
 
-    internal func renderMusicColors(context: RenderContext) -> [LEDColor] {
-        guard isMusicCaptureRunning else {
-            return Array(repeating: .black, count: context.ledCount)
-        }
-        musicSyncEngine.updateSpectrumFromLatestSamples()
-        return musicSyncEngine.renderer.render(context: context, dsp: musicSyncEngine.dsp)
-    }
-
-    internal func tickMusicHardwareFeedIfNeeded(now: TimeInterval) async {
+    internal func tickMusicHardwareFeedIfNeeded(now: TimeInterval, offloadCompute: Bool = false) async {
         guard isMusicCaptureRunning,
               settings.musicSrc == .pcdevice,
               settings.mode == .hardware,
-              connectionState.isConnected,
+              let device = connectionState.connectedDevice,
               !isStreamingPaused,
               !isWriteInFlight else {
             return
         }
 
-        let lastTime = musicSyncEngine.lastComputerRhythmFeedTime ?? (now - 0.05)
-        guard (now - lastTime) + 1e-9 >= 0.05 else {
-            return
+        let payload: [UInt8]?
+        if offloadCompute {
+            payload = await renderKernel.computeComputerRhythmPayloadOffMainThread(
+                now: now,
+                sensitivity: settings.sens,
+                effectIndex: settings.devMusicIdx
+            )
+            guard isMusicCaptureRunning,
+                  settings.musicSrc == .pcdevice,
+                  settings.mode == .hardware,
+                  connectionState.connectedDevice?.id == device.id,
+                  !isStreamingPaused,
+                  !isWriteInFlight else {
+                return
+            }
+        } else {
+            payload = renderKernel.computeComputerRhythmPayloadIfDue(
+                now: now,
+                sensitivity: settings.sens,
+                effectIndex: settings.devMusicIdx
+            )
         }
 
-        musicSyncEngine.updateSpectrumFromLatestSamples()
-        let v = musicSyncEngine.dsp.bandLevel(lowHz: 40.0, highHz: 8000.0)
-        let peak = max(v, max(musicSyncEngine.computerRhythmFeedPeak * 0.995, 0.1))
-        musicSyncEngine.computerRhythmFeedPeak = peak
-
-        let sens = max(10, min(200, settings.sens))
-        let lvl = min(1.0, max(0.0, (v / peak) * (Double(sens) / 100.0)))
-        let levelByte = UInt8(min(100, max(0, Int((lvl * 100.0).rounded()))))
-        let idxByte = UInt8(max(0, min(255, settings.devMusicIdx)) & 0xFF)
-
-        musicSyncEngine.lastComputerRhythmFeedTime = now
-        isWriteInFlight = true
-        defer { isWriteInFlight = false }
-        try? await sendRawRBCommand(action: .setComputerRhythm, payload: [idxByte, levelByte])
+        guard let payload else { return }
+        _ = await tryWithSerializedWireWrite {
+            let frame = WireProtocol.rbFrame(
+                action: .setComputerRhythm,
+                payload: payload,
+                seq: sequence.next()
+            )
+            try? await sendWireFrame(frame, to: device)
+        }
     }
 }

@@ -148,12 +148,7 @@ struct GradientPanelView: View {
             .disabled(!session.settings.grad3on)
             .opacity(session.settings.grad3on ? 1.0 : 0.45)
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 
     private var animationCard: some View {
@@ -194,12 +189,7 @@ struct GradientPanelView: View {
             }
             .opacity(session.settings.gradAnim ? 1.0 : 0.55)
         }
-        .padding(16)
-        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
-        )
+        .panelCard()
     }
 
     private func colorPickerRow(

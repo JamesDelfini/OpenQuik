@@ -492,4 +492,44 @@ struct HardwareAndSettingsTests {
             + Array(repeating: UInt8(0), count: 56)
         #expect(harness.transport.sentHIDReports == [expectedHIDEffect])
     }
+
+    @Test("Debug log entries use Unix wall-clock timestamps independent of monotonic uptime used for keep-alive and FPS")
+    func debugLogUsesWallClockTimestampsWhileKeepAliveUsesMonotonicClock() async throws {
+        let wallStart: TimeInterval = 1_735_689_600.0 // 2025-01-01T00:00:00Z
+        let harness = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialTime: 120.0,
+            initialWallClock: wallStart
+        )
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(2)
+        session.setTransport(.sc)
+        session.setStaticColor(.red)
+        session.setDebugLogEnabled(true)
+
+        await session.renderTick()
+        let firstEntry = try #require(session.debugLog.last)
+        #expect(firstEntry.timestamp == wallStart)
+        #expect(harness.transport.sentSerialFrames.count == 1)
+
+        // Simulate wall-clock NTP/DST backward jump by 1 hour while monotonic clock stays steady
+        let shiftedWall = wallStart - 3600.0
+        harness.clock.setWallClock(shiftedWall)
+        session.appendDebugLog("After NTP shift")
+        #expect(session.debugLog.last?.timestamp == shiftedWall)
+
+        // Advance monotonic clock by 0.5s (< 1.0s keep-alive window) -> duplicate frame still suppressed
+        harness.clock.advance(by: 0.5)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.count == 1)
+
+        // Advance another 0.6s (total 1.1s >= 1.0s) -> keep-alive resends and logs wall-clock timestamp
+        harness.clock.advance(by: 0.6)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.count == 2)
+        let keepAliveEntry = try #require(session.debugLog.last)
+        #expect(keepAliveEntry.message.hasPrefix("TX 53 43"))
+        #expect(abs(keepAliveEntry.timestamp - (shiftedWall + 1.1)) < 1e-6)
+    }
 }

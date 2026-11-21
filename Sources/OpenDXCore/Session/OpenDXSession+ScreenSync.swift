@@ -1,20 +1,33 @@
 import Foundation
 import Observation
 
+internal struct DisplayIdentity: Equatable, Sendable {
+    let displayID: UInt32?
+    let uuid: String?
+    let name: String?
+
+    init(displayID: UInt32? = nil, uuid: String?, name: String?) {
+        self.displayID = displayID
+        self.uuid = uuid
+        self.name = name
+    }
+
+    init(_ descriptor: DisplayDescriptor) {
+        self.displayID = descriptor.displayID
+        self.uuid = descriptor.uuid
+        self.name = descriptor.name
+    }
+}
+
 @MainActor
 @Observable
 internal final class ScreenSyncState {
     var availableDisplays: [DisplayDescriptor] = []
     var selectedDisplayID: UInt32?
-    var activeCaptureDisplayID: UInt32?
-    var activeCaptureDisplayUUID: String?
-    var activeCaptureDisplayName: String?
-    var lastInterruptedDisplayID: UInt32?
-    var lastInterruptedDisplayUUID: String?
-    var lastInterruptedDisplayName: String?
+    var activeCaptureDisplay: DisplayIdentity?
+    var lastInterruptedDisplay: DisplayIdentity?
+    var disconnectedDisplay: DisplayIdentity?
     var pausedForDisconnect: Bool = false
-    var disconnectedDisplayUUID: String?
-    var disconnectedDisplayName: String?
     var latestFrame: ScreenFrame?
     var statusText: String = "Stopped"
     var errorMessage: String?
@@ -28,8 +41,6 @@ extension OpenDXSession {
         "Screen Recording permission required. Enable access in System Settings → Privacy & Security → Screen & System Audio Recording."
 
     internal func configureScreenSync() {
-        registerRenderer(ScreenSyncRenderer(frameBox: screenSyncState.frameBox), for: .screen)
-
         environment.screenCapture.setDisplayChangeHandler { [weak self] displays in
             Task { @MainActor [weak self] in
                 await self?.handleDisplaysChanged(displays)
@@ -165,7 +176,7 @@ extension OpenDXSession {
             s.selectedDisplayName = display.name
         }
 
-        if isScreenCaptureRunning && screenSyncState.activeCaptureDisplayID != display.displayID {
+        if isScreenCaptureRunning && screenSyncState.activeCaptureDisplay?.displayID != display.displayID {
             await startCaptureOnDisplay(display)
         }
     }
@@ -216,9 +227,7 @@ extension OpenDXSession {
         clearDisconnectTracking()
         screenSyncState.frameBox.clearAndReset()
         screenSyncState.latestFrame = nil
-        screenSyncState.activeCaptureDisplayID = nil
-        screenSyncState.activeCaptureDisplayUUID = nil
-        screenSyncState.activeCaptureDisplayName = nil
+        screenSyncState.activeCaptureDisplay = nil
         screenSyncState.statusText = "Stopped"
         isScreenCaptureRunning = false
         await environment.screenCapture.stopCapture()
@@ -227,11 +236,8 @@ extension OpenDXSession {
 
     private func clearDisconnectTracking() {
         screenSyncState.pausedForDisconnect = false
-        screenSyncState.disconnectedDisplayUUID = nil
-        screenSyncState.disconnectedDisplayName = nil
-        screenSyncState.lastInterruptedDisplayID = nil
-        screenSyncState.lastInterruptedDisplayUUID = nil
-        screenSyncState.lastInterruptedDisplayName = nil
+        screenSyncState.disconnectedDisplay = nil
+        screenSyncState.lastInterruptedDisplay = nil
     }
 
     private func startCaptureOnDisplay(_ target: DisplayDescriptor) async {
@@ -268,9 +274,7 @@ extension OpenDXSession {
             }
             invalidateFrameCache()
             screenSyncState.selectedDisplayID = target.displayID
-            screenSyncState.activeCaptureDisplayID = target.displayID
-            screenSyncState.activeCaptureDisplayUUID = target.uuid
-            screenSyncState.activeCaptureDisplayName = target.name
+            screenSyncState.activeCaptureDisplay = DisplayIdentity(target)
             screenSyncState.statusText = "Capturing \(target.name)"
             screenSyncState.errorMessage = nil
             statusMessage = nil
@@ -279,9 +283,7 @@ extension OpenDXSession {
         } catch {
             screenSyncState.frameBox.clearAndReset()
             screenSyncState.latestFrame = nil
-            screenSyncState.activeCaptureDisplayID = nil
-            screenSyncState.activeCaptureDisplayUUID = nil
-            screenSyncState.activeCaptureDisplayName = nil
+            screenSyncState.activeCaptureDisplay = nil
             let msg = formatScreenCaptureError(error)
             screenSyncState.statusText = environment.screenCapture.preflightPermission() ? "Error" : "Permission required"
             screenSyncState.errorMessage = msg
@@ -293,15 +295,11 @@ extension OpenDXSession {
 
     private func handleCaptureStreamError(_ message: String, generation: UInt64) {
         guard screenSyncState.frameBox.currentGeneration == generation else { return }
-        screenSyncState.lastInterruptedDisplayID = screenSyncState.activeCaptureDisplayID
-        screenSyncState.lastInterruptedDisplayUUID = screenSyncState.activeCaptureDisplayUUID
-        screenSyncState.lastInterruptedDisplayName = screenSyncState.activeCaptureDisplayName
+        screenSyncState.lastInterruptedDisplay = screenSyncState.activeCaptureDisplay
 
         screenSyncState.frameBox.clearAndReset()
         screenSyncState.latestFrame = nil
-        screenSyncState.activeCaptureDisplayID = nil
-        screenSyncState.activeCaptureDisplayUUID = nil
-        screenSyncState.activeCaptureDisplayName = nil
+        screenSyncState.activeCaptureDisplay = nil
         isScreenCaptureRunning = false
         invalidateFrameCache()
 
@@ -312,57 +310,60 @@ extension OpenDXSession {
         appendDebugLog(formatted)
     }
 
+    private func pauseForDisconnectedDisplay(
+        _ lost: DisplayIdentity,
+        remainingDisplays displays: [DisplayDescriptor],
+        stopActiveCapture: Bool
+    ) async {
+        let lostUUID = lost.uuid ?? settings.selectedDisplayUUID
+        let lostName = lost.name ?? settings.selectedDisplayName ?? "Selected display"
+
+        if stopActiveCapture {
+            screenSyncState.frameBox.clearAndReset()
+            screenSyncState.latestFrame = nil
+            screenSyncState.activeCaptureDisplay = nil
+            isScreenCaptureRunning = false
+            invalidateFrameCache()
+        }
+        screenSyncState.lastInterruptedDisplay = nil
+        screenSyncState.pausedForDisconnect = true
+        screenSyncState.disconnectedDisplay = DisplayIdentity(uuid: lostUUID, name: lostName)
+        screenSyncState.selectedDisplayID = resolveDisplay(in: displays)?.displayID
+
+        let msg = "Display \"\(lostName)\" disconnected. Screen Sync paused."
+        screenSyncState.statusText = "Display disconnected"
+        screenSyncState.errorMessage = msg
+        statusMessage = msg
+        appendDebugLog(msg)
+
+        if stopActiveCapture {
+            await environment.screenCapture.stopCapture()
+        }
+    }
+
     private func handleDisplaysChanged(_ displays: [DisplayDescriptor]) async {
         screenSyncState.availableDisplays = displays
 
-        if isScreenCaptureRunning, let activeID = screenSyncState.activeCaptureDisplayID {
-            let stillPresent = displays.contains(where: { $0.displayID == activeID })
-            if !stillPresent {
-                let lostUUID = screenSyncState.activeCaptureDisplayUUID ?? settings.selectedDisplayUUID
-                let lostName = screenSyncState.activeCaptureDisplayName ?? settings.selectedDisplayName ?? "Selected display"
-
-                screenSyncState.frameBox.clearAndReset()
-                screenSyncState.latestFrame = nil
-                screenSyncState.activeCaptureDisplayID = nil
-                screenSyncState.activeCaptureDisplayUUID = nil
-                screenSyncState.activeCaptureDisplayName = nil
-                screenSyncState.lastInterruptedDisplayID = nil
-                screenSyncState.lastInterruptedDisplayUUID = nil
-                screenSyncState.lastInterruptedDisplayName = nil
-                screenSyncState.pausedForDisconnect = true
-                screenSyncState.disconnectedDisplayUUID = lostUUID
-                screenSyncState.disconnectedDisplayName = lostName
-                screenSyncState.selectedDisplayID = resolveDisplay(in: displays)?.displayID
-
-                let msg = "Display \"\(lostName)\" disconnected. Screen Sync paused."
-                screenSyncState.statusText = "Display disconnected"
-                screenSyncState.errorMessage = msg
-                statusMessage = msg
-                isScreenCaptureRunning = false
-                invalidateFrameCache()
-                appendDebugLog(msg)
-                await environment.screenCapture.stopCapture()
+        if isScreenCaptureRunning,
+           let activeDisplay = screenSyncState.activeCaptureDisplay,
+           let activeID = activeDisplay.displayID {
+            if !displays.contains(where: { $0.displayID == activeID }) {
+                await pauseForDisconnectedDisplay(
+                    activeDisplay,
+                    remainingDisplays: displays,
+                    stopActiveCapture: true
+                )
                 return
             }
         } else if !isScreenCaptureRunning,
-                  let interruptedID = screenSyncState.lastInterruptedDisplayID,
+                  let interrupted = screenSyncState.lastInterruptedDisplay,
+                  let interruptedID = interrupted.displayID,
                   !displays.contains(where: { $0.displayID == interruptedID }) {
-            let lostUUID = screenSyncState.lastInterruptedDisplayUUID ?? settings.selectedDisplayUUID
-            let lostName = screenSyncState.lastInterruptedDisplayName ?? settings.selectedDisplayName ?? "Selected display"
-
-            screenSyncState.lastInterruptedDisplayID = nil
-            screenSyncState.lastInterruptedDisplayUUID = nil
-            screenSyncState.lastInterruptedDisplayName = nil
-            screenSyncState.pausedForDisconnect = true
-            screenSyncState.disconnectedDisplayUUID = lostUUID
-            screenSyncState.disconnectedDisplayName = lostName
-            screenSyncState.selectedDisplayID = resolveDisplay(in: displays)?.displayID
-
-            let msg = "Display \"\(lostName)\" disconnected. Screen Sync paused."
-            screenSyncState.statusText = "Display disconnected"
-            screenSyncState.errorMessage = msg
-            statusMessage = msg
-            appendDebugLog(msg)
+            await pauseForDisconnectedDisplay(
+                interrupted,
+                remainingDisplays: displays,
+                stopActiveCapture: false
+            )
             return
         }
 
@@ -371,8 +372,7 @@ extension OpenDXSession {
         if screenSyncState.pausedForDisconnect && settings.mode == .screen {
             if let recovered = matchDisconnectedDisplay(in: displays) {
                 screenSyncState.pausedForDisconnect = false
-                screenSyncState.disconnectedDisplayUUID = nil
-                screenSyncState.disconnectedDisplayName = nil
+                screenSyncState.disconnectedDisplay = nil
                 screenSyncState.selectedDisplayID = recovered.displayID
                 if environment.screenCapture.preflightPermission() {
                     await startCaptureOnDisplay(recovered)
@@ -403,11 +403,12 @@ extension OpenDXSession {
     }
 
     private func matchDisconnectedDisplay(in displays: [DisplayDescriptor]) -> DisplayDescriptor? {
-        if let uuid = screenSyncState.disconnectedDisplayUUID, !uuid.isEmpty,
+        guard let disconnected = screenSyncState.disconnectedDisplay else { return nil }
+        if let uuid = disconnected.uuid, !uuid.isEmpty,
            let byUUID = displays.first(where: { $0.uuid == uuid }) {
             return byUUID
         }
-        if let name = screenSyncState.disconnectedDisplayName, !name.isEmpty,
+        if let name = disconnected.name, !name.isEmpty,
            let byName = displays.first(where: { $0.name == name }) {
             return byName
         }

@@ -45,11 +45,11 @@ private final class DispatchWorkItemToken: CancellableToken, @unchecked Sendable
 
 public final class SystemClockAdapter: ClockAdapter, Sendable {
     private let timerQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.renderTimer",
+        label: "\(AppBranding.bundleIdentifier).renderTimer",
         qos: .userInteractive
     )
     private let debounceQueue = DispatchQueue(
-        label: "com.jamesdelfini.OpenDXRemastered.debounce",
+        label: "\(AppBranding.bundleIdentifier).debounce",
         qos: .utility
     )
 
@@ -57,6 +57,10 @@ public final class SystemClockAdapter: ClockAdapter, Sendable {
 
     public var now: TimeInterval {
         ProcessInfo.processInfo.systemUptime
+    }
+
+    public func wallClockNow() -> TimeInterval {
+        Date().timeIntervalSince1970
     }
 
     public func sleep(milliseconds: Int) async {

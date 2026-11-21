@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import OpenDXCore
 
@@ -249,7 +250,7 @@ struct OpenDXSessionTests {
     }
 
     // Helper to build a 24-byte 0x82 reply vector
-    private static func makeDeviceInfoReply(
+    private nonisolated static func makeDeviceInfoReply(
         seq: UInt8,
         deviceID: (UInt8, UInt8, UInt8) = (0x00, 0x06, 0x03),
         displayInches: UInt8 = 27,
@@ -739,5 +740,194 @@ struct OpenDXSessionTests {
         let entry = try #require(session.debugLog.last)
         #expect(entry.message.hasPrefix("TX 53 43 00 48"))
         #expect(entry.message.hasSuffix("… (72 bytes)"))
+    }
+
+    @Test("sendRawRBCommand and readDeviceInfo wait for in-flight multi-report HID frame to finish without interleaving")
+    func rbCommandsAndReadDeviceInfoDoNotInterleaveMultiReportHIDFrame() async throws {
+        struct Unique13HIDRenderer: ModeRenderer {
+            mutating func render(context: RenderContext) -> [LEDColor] {
+                var out: [LEDColor] = []
+                for i in 0..<context.ledCount {
+                    out.append(LEDColor(r: UInt8(i + 1), g: UInt8(i + 50), b: UInt8(i + 100)))
+                }
+                return out
+            }
+            mutating func reset() {}
+        }
+
+        let harness = TestHarness(devices: [Self.sampleHIDDevice])
+        harness.transport.setOnSendHID { report, transport in
+            if report.count >= 5 && report[0] == 0x52 && report[1] == 0x42 && report[4] == 0x82 {
+                let reply = Self.makeDeviceInfoReply(seq: report[3], ledCount: 13, fw: (1, 8, 2))
+                transport.emit(.receivedHIDInputReport(reply + Array(repeating: 0, count: 40)))
+            }
+        }
+        let session = harness.makeSession()
+        session.registerRenderer(Unique13HIDRenderer(), for: .effects)
+        try await session.connect(to: Self.sampleHIDDevice, queryDeviceInfo: false)
+        session.setLEDCount(13) // 72-byte SC frame -> two 64-byte HID output reports
+        session.setTransport(.sc)
+        session.setMode(.effects)
+
+        // Hold report 0 of the 2-report HID SC frame mid-flight
+        harness.transport.setHoldWrites(true)
+        let renderTask = Task { await session.renderTick() }
+        while harness.transport.inFlightWriteCount == 0 {
+            await Task.yield()
+        }
+        #expect(harness.transport.sentHIDReports.count == 1)
+        #expect(Array(harness.transport.sentHIDReports[0][0..<2]) == [0x53, 0x43])
+
+        // Queue sendRawRBCommand and readDeviceInfo while SC frame is mid-flight
+        let rbTask = Task {
+            try await session.sendRawRBCommand(action: .setLedEffect, payload: [2, 5])
+        }
+        for _ in 0..<5 { await Task.yield() }
+        let infoTask = Task { await session.readDeviceInfo() }
+        for _ in 0..<20 { await Task.yield() }
+
+        // Neither RB command may interleave while SC report 0 is still in flight
+        #expect(harness.transport.sentHIDReports.count == 1)
+
+        // Release report 0 -> report 1 (continuation of SC frame) must be sent next, STILL before any RB frame
+        harness.transport.releaseNextHeldWrite()
+        while harness.transport.sentHIDReports.count < 2 {
+            await Task.yield()
+        }
+        for _ in 0..<15 { await Task.yield() }
+        #expect(harness.transport.sentHIDReports.count == 2)
+        // Report 1 must be SC continuation (remaining 8 bytes + 56 zero pad), NOT an RB header
+        #expect(Array(harness.transport.sentHIDReports[1][0..<2]) != [0x52, 0x42])
+        #expect(Array(harness.transport.sentHIDReports[1][8..<64]) == Array(repeating: UInt8(0), count: 56))
+
+        // Release report 1 -> now queued RB 0x85 and RB 0x82 execute sequentially
+        harness.transport.releaseNextHeldWrite()
+        await renderTask.value
+
+        // While RB 0x85 holds the write gate, an overlapping renderTick must drop without interleaving
+        while harness.transport.sentHIDReports.count < 3 {
+            await Task.yield()
+        }
+        #expect(harness.transport.sentHIDReports[2][0] == 0x52)
+        #expect(harness.transport.sentHIDReports[2][1] == 0x42)
+        #expect(harness.transport.sentHIDReports[2][4] == 0x85)
+
+        await session.renderTick()
+        #expect(harness.transport.sentHIDReports.count == 3)
+
+        // Release remaining writes and await completion
+        harness.transport.setHoldWrites(false)
+        harness.transport.releaseAllHeldWrites()
+        try await rbTask.value
+        let info = try #require(await infoTask.value)
+        #expect(info.ledCount == 13)
+
+        let reports = harness.transport.sentHIDReports
+        try #require(reports.count == 4)
+        // Reports 0 + 1 reassemble cleanly into a valid 72-byte SC frame
+        let reassembledSC = Array(reports[0] + reports[1][0..<8])
+        #expect(Array(reassembledSC[0..<6]) == [0x53, 0x43, 0x00, 72, 0x02, 0x80])
+        let scSum = reassembledSC.dropLast().reduce(UInt32(0)) { $0 &+ UInt32($1) }
+        #expect(reassembledSC[71] == UInt8(scSum & 0xFF))
+        // Report 2 is RB 0x85 [2, 5] with seq 3
+        #expect(Array(reports[2][0..<7]) == [0x52, 0x42, 0x08, 0x03, 0x85, 0x02, 0x05])
+        // Report 3 is RB 0x82 with seq 4
+        #expect(Array(reports[3][0..<5]) == [0x52, 0x42, 0x06, 0x04, 0x82])
+    }
+
+    @Test("sendRawRBCommand waits for all chunks of an in-flight chunked RB 0x86 frame before transmitting")
+    func rbCommandDoesNotInterleaveChunkedRB0x86Frame() async throws {
+        struct Striped12Renderer: ModeRenderer {
+            mutating func render(context: RenderContext) -> [LEDColor] {
+                var out: [LEDColor] = []
+                for i in 0..<context.ledCount {
+                    let r = UInt8(i * 10 + 1)
+                    let g = UInt8(i * 5)
+                    let b = UInt8(255 - i * 10)
+                    out.append(LEDColor(r: r, g: g, b: b))
+                }
+                return out
+            }
+            mutating func reset() {}
+        }
+
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        session.registerRenderer(Striped12Renderer(), for: .effects)
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(12) // 2 RB 0x86 chunks (55B + 5B)
+        session.setTransport(.rb)
+        session.setMode(.effects)
+
+        harness.transport.setHoldWrites(true)
+        let renderTask = Task { await session.renderTick() }
+        while harness.transport.inFlightWriteCount == 0 {
+            await Task.yield()
+        }
+
+        let cmdTask = Task {
+            try await session.sendRawRBCommand(action: .setBrightness, payload: [80])
+        }
+        for _ in 0..<20 { await Task.yield() }
+
+        // Only chunk 1 has been sent so far
+        #expect(harness.transport.sentSerialFrames.count == 1)
+        #expect(harness.transport.sentSerialFrames[0][4] == 0x86)
+
+        // Release all writes -> chunk 2 MUST precede RB 0x87
+        harness.transport.setHoldWrites(false)
+        harness.transport.releaseAllHeldWrites()
+        await renderTask.value
+        try await cmdTask.value
+
+        let frames = harness.transport.sentSerialFrames
+        try #require(frames.count == 3)
+        #expect(frames[0][4] == 0x86)
+        #expect(frames[1][4] == 0x86)
+        #expect(frames[2][4] == 0x87)
+        #expect(frames[2][5] == 80)
+    }
+
+    @Test("Repeating render timer executes frame computation off the main thread while direct renderTick stays deterministic")
+    func repeatingRenderTimerComputesFramesOffMainThread() async throws {
+        final class ThreadRecordingRenderer: ModeRenderer, @unchecked Sendable {
+            private let lock = OSAllocatedUnfairLock(initialState: [Bool]())
+
+            var recordedMainThreadFlags: [Bool] {
+                lock.withLock { $0 }
+            }
+
+            func render(context: RenderContext) -> [LEDColor] {
+                let onMain = Thread.isMainThread
+                lock.withLock { $0.append(onMain) }
+                return Array(repeating: LEDColor(r: 10, g: 20, b: 30), count: context.ledCount)
+            }
+
+            func reset() {}
+        }
+
+        let renderer = ThreadRecordingRenderer()
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        session.registerRenderer(renderer, for: .effects)
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(2)
+        session.setTransport(.sc)
+        session.setMode(.effects)
+        session.startRenderLoop()
+
+        // Fire the repeating timer callback (live tick path)
+        harness.clock.fireRepeatingTick()
+        for _ in 0..<200 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        #expect(renderer.recordedMainThreadFlags == [false])
+        #expect(session.previewColors == [LEDColor(r: 10, g: 20, b: 30), LEDColor(r: 10, g: 20, b: 30)])
+        let frame = try #require(harness.transport.sentSerialFrames.first)
+        #expect(Array(frame[6..<(frame.count - 1)]) == [1, 10, 20, 30, 2])
+
+        session.stopRenderLoop()
     }
 }
