@@ -1,0 +1,13 @@
+# Local reference files & macOS metadata
+temp/
+.DS_Store
+
+# Swift Package Manager & Xcode build outputs
+.build/
+.swiftpm/
+build/
+dist/
+DerivedData/
+*.xcworkspace
+*.xcuserdata
+*.app/
