@@ -4,7 +4,7 @@ import OpenDXCore
 enum ProductionEnvironmentFactory {
     static func makeEnvironment() -> PlatformEnvironment {
         PlatformEnvironment(
-            controllerTransport: PlaceholderControllerTransportAdapter(),
+            controllerTransport: NativeUSBControllerTransportAdapter(),
             audioCapture: NativeAudioCaptureAdapter(),
             screenCapture: ScreenCaptureKitAdapter(),
             systemLifecycle: PlaceholderSystemLifecycleAdapter(),

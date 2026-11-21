@@ -37,7 +37,7 @@ struct MenuBarPopoverView: View {
                         .lineLimit(1)
                 }
                 Spacer()
-                Button(session.connectionState.isConnected ? "Disconnect" : "Connect") {
+                Button(connectButtonTitle) {
                     Task {
                         if session.connectionState.isConnected {
                             await session.disconnect()
@@ -48,25 +48,55 @@ struct MenuBarPopoverView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!session.connectionState.isConnected && session.attachedDevices.isEmpty)
+                .disabled(isConnecting || (!session.connectionState.isConnected && session.attachedDevices.isEmpty))
             }
 
             if session.attachedDevices.count > 1 {
-                Picker("Controller", selection: Binding(
-                    get: { session.connectionState.connectedDevice?.id ?? session.attachedDevices.first?.id ?? "" },
-                    set: { newID in
-                        if let device = session.attachedDevices.first(where: { $0.id == newID }) {
-                            Task { try? await session.connect(to: device) }
+                HStack(spacing: 8) {
+                    Text("Controller")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
+                        ForEach(session.attachedDevices) { device in
+                            Button {
+                                Task { try? await session.connect(to: device) }
+                            } label: {
+                                HStack {
+                                    Text(device.menuLabel(among: session.attachedDevices))
+                                    if session.connectionState.connectedDevice?.id == device.id {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
                         }
+                        if session.connectionState.isConnected {
+                            Divider()
+                            Button("Disconnect", role: .destructive) {
+                                Task { await session.disconnect() }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(activeControllerMenuTitle)
+                                .font(.caption)
+                                .lineLimit(1)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.white.opacity(0.9))
                     }
-                )) {
-                    ForEach(session.attachedDevices) { device in
-                        Text("\(device.name) (\(device.transportKind.displayName))")
-                            .tag(device.id)
-                    }
+                    .menuStyle(.borderedButton)
+                    .controlSize(.small)
+                    .disabled(isConnecting)
                 }
-                .pickerStyle(.menu)
-                .controlSize(.small)
+            }
+
+            if let statusMessage = session.statusMessage, !statusMessage.isEmpty {
+                Text(statusMessage)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
             }
 
             Divider().overlay(Color.white.opacity(0.1))
@@ -224,6 +254,26 @@ struct MenuBarPopoverView: View {
         .frame(width: 288)
         .background(Color(red: 0.10, green: 0.11, blue: 0.14))
         .preferredColorScheme(.dark)
+    }
+
+    private var isConnecting: Bool {
+        if case .connecting = session.connectionState { return true }
+        return false
+    }
+
+    private var connectButtonTitle: String {
+        switch session.connectionState {
+        case .connected: return "Disconnect"
+        case .connecting: return "Connecting…"
+        case .disconnected: return "Connect"
+        }
+    }
+
+    private var activeControllerMenuTitle: String {
+        if let active = session.connectionState.connectedDevice {
+            return active.menuLabel(among: session.attachedDevices)
+        }
+        return "Select controller…"
     }
 
     private var statusDotColor: Color {

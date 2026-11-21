@@ -6,11 +6,11 @@ import os
 @Observable
 public final class OpenDXSession {
     public internal(set) var settings: AppSettings
-    public private(set) var connectionState: ConnectionState = .disconnected
-    public private(set) var attachedDevices: [USBDeviceDescriptor] = []
-    public private(set) var deviceInfo: DeviceInfo?
-    public private(set) var previewColors: [LEDColor]
-    public private(set) var stats = TelemetryStats()
+    public internal(set) var connectionState: ConnectionState = .disconnected
+    public internal(set) var attachedDevices: [USBDeviceDescriptor] = []
+    public internal(set) var deviceInfo: DeviceInfo?
+    public internal(set) var previewColors: [LEDColor]
+    public internal(set) var stats = TelemetryStats()
     public internal(set) var debugLog: [DebugLogEntry] = []
     public internal(set) var statusMessage: String?
     public internal(set) var isMusicCaptureRunning: Bool = false
@@ -23,8 +23,8 @@ public final class OpenDXSession {
     internal let environment: PlatformEnvironment
     internal let musicSyncEngine = MusicSyncEngine()
     internal let screenSyncState = ScreenSyncState()
-    private let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
-    private var sequence = SequenceGenerator()
+    internal let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
+    internal var sequence = SequenceGenerator()
     private var renderers: [LightingMode: any ModeRenderer] = [
         .staticColor: StaticColorRenderer(),
         .gradient: GradientRenderer(),
@@ -33,17 +33,23 @@ public final class OpenDXSession {
     private var elapsedTime: Double = 0
     private var lastTickTime: TimeInterval?
     private var orientationTestUntil: TimeInterval?
-    internal var isStreamingPaused: Bool = false
+    internal var streamingPauseCount: Int = 0
+    internal var isStreamingPaused: Bool { streamingPauseCount > 0 }
     internal var isWriteInFlight: Bool = false
     private var lastSentOutput: [UInt8]?
     private var lastSendTime: TimeInterval = 0
     private var sendGeneration: UInt64 = 0
-    private var fpsWindowStart: TimeInterval?
-    private var sentFramesInWindow: Int = 0
+    var fpsWindowStart: TimeInterval?
+    var sentFramesInWindow: Int = 0
     private var renderTimerToken: (any CancellableToken)?
-    private var isRenderLoopRunning: Bool = false
+    var isRenderLoopRunning: Bool = false
     private var saveDebounceToken: (any CancellableToken)?
     private var nextLogID: UInt64 = 1
+    var isDiscoveryActive: Bool = false
+    var userDisconnectedManually: Bool = false
+    var connectionGeneration: UInt64 = 0
+    var consecutiveWriteErrors: Int = 0
+    var autoConnectTask: Task<Void, Never>?
     private static let maxDebugLogEntries = 200
     private static let settingsSaveDebounceMs = 300
 
@@ -83,29 +89,11 @@ public final class OpenDXSession {
                 }
             case let .devicesChanged(devices):
                 Task { @MainActor [weak self] in
-                    self?.attachedDevices = devices
+                    await self?.handleDevicesChanged(devices)
                 }
             case let .disconnected(deviceID, errorDescription):
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if self.connectionState.connectedDevice?.id == deviceID {
-                        self.connectionState = .disconnected
-                        self.deviceInfo = nil
-                        self.stats = TelemetryStats()
-                        self.sentFramesInWindow = 0
-                        self.fpsWindowStart = nil
-                        if self.musicSyncStatus.isControllerMicActive {
-                            self.musicSyncStatus = .stopped
-                        }
-                        self.invalidateFrameCache()
-                        self.environment.systemLifecycle.endStreamingActivity()
-                        self.statusMessage = errorDescription
-                        if let errorDescription {
-                            self.appendDebugLog("Disconnected: \(errorDescription)")
-                        } else {
-                            self.appendDebugLog("Disconnected")
-                        }
-                    }
+                    await self?.handleTransportDisconnected(deviceID: deviceID, errorDescription: errorDescription)
                 }
             }
         }
@@ -190,14 +178,6 @@ public final class OpenDXSession {
         scheduleSettingsSave()
     }
 
-    public func startDiscovery() {
-        environment.controllerTransport.startDiscovery()
-    }
-
-    public func stopDiscovery() {
-        environment.controllerTransport.stopDiscovery()
-    }
-
     public func startRenderLoop() {
         isRenderLoopRunning = true
         rescheduleRenderTimer()
@@ -225,112 +205,6 @@ public final class OpenDXSession {
                 await self?.renderTick()
             }
         }
-    }
-
-    public func connect(to device: USBDeviceDescriptor, queryDeviceInfo: Bool = true) async throws {
-        if connectionState.isConnected {
-            await environment.controllerTransport.close()
-            deviceInfo = nil
-        }
-        connectionState = .connecting(device)
-        do {
-            try await environment.controllerTransport.open(device: device)
-        } catch {
-            connectionState = .disconnected
-            throw error
-        }
-        connectionState = .connected(device)
-        settings.connType = device.transportKind
-        scheduleSettingsSave()
-        invalidateFrameCache()
-        fpsWindowStart = environment.clock.now
-        sentFramesInWindow = 0
-        if isRenderLoopRunning {
-            environment.systemLifecycle.beginStreamingActivity(
-                reason: "Streaming real-time LED frames to USB controller"
-            )
-        }
-        if queryDeviceInfo {
-            _ = await readDeviceInfo()
-        }
-    }
-
-    @discardableResult
-    public func connectPreferredDevice(queryDeviceInfo: Bool = true) async -> Bool {
-        let candidates = attachedDevices
-        let preferred = candidates.first(where: { $0.transportKind == settings.connType })
-            ?? candidates.first(where: { $0.transportKind == settings.connType.opposite })
-        guard let target = preferred else { return false }
-        do {
-            try await connect(to: target, queryDeviceInfo: queryDeviceInfo)
-            return true
-        } catch {
-            statusMessage = "Could not connect to \(target.name): \(error.localizedDescription)"
-            appendDebugLog("Connect failed: \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    public func disconnect() async {
-        await environment.controllerTransport.close()
-        connectionState = .disconnected
-        deviceInfo = nil
-        stats = TelemetryStats()
-        sentFramesInWindow = 0
-        fpsWindowStart = nil
-        if musicSyncStatus.isControllerMicActive {
-            musicSyncStatus = .stopped
-        }
-        invalidateFrameCache()
-        environment.systemLifecycle.endStreamingActivity()
-    }
-
-    @discardableResult
-    public func readDeviceInfo() async -> DeviceInfo? {
-        guard let device = connectionState.connectedDevice else { return nil }
-        isStreamingPaused = true
-        defer { isStreamingPaused = false }
-
-        rxBuffer.withLock { $0.removeAll(keepingCapacity: true) }
-        let reqFrame = WireProtocol.rbFrame(action: .readDeviceInfo, seq: sequence.next())
-        let reqSeq = reqFrame[3]
-
-        do {
-            try await sendWireFrame(reqFrame, to: device)
-        } catch {
-            return nil
-        }
-
-        let deadline = environment.clock.now + Double(WireProtocol.deviceInfoTimeoutMilliseconds) / 1000.0
-        var resolved: DeviceInfo?
-
-        while true {
-            let snapshot = rxBuffer.withLock { $0 }
-            let match = WireProtocol.findDeviceInfoReply(in: snapshot, expectedSeq: reqSeq)
-            if let exact = match.exact {
-                resolved = exact
-                break
-            }
-            let remaining = deadline - environment.clock.now
-            if remaining <= 0 {
-                resolved = match.fallback
-                break
-            }
-            let stepMs = max(1, min(10, Int((remaining * 1000.0).rounded(.up))))
-            await environment.clock.sleep(milliseconds: stepMs)
-        }
-
-        if let info = resolved {
-            deviceInfo = info
-            if (1...253).contains(info.ledCount) {
-                settings.ledCount = info.ledCount
-            }
-            settings.transport = info.recommendedTransport
-            invalidateFrameCache()
-            scheduleSettingsSave()
-            appendDebugLog("Device info: id=\(info.deviceID) leds=\(info.ledCount) fw=\(info.firmwareVersion)")
-        }
-        return resolved
     }
 
     public func sendRawRBCommand(action: ProtocolAction, payload: [UInt8] = []) async throws {
@@ -458,7 +332,7 @@ public final class OpenDXSession {
         }
     }
 
-    private func sendWireFrame(_ frame: [UInt8], to device: USBDeviceDescriptor) async throws {
+    func sendWireFrame(_ frame: [UInt8], to device: USBDeviceDescriptor) async throws {
         logTXFrame(frame)
         switch device.transportKind {
         case .hid:
@@ -558,9 +432,12 @@ public final class OpenDXSession {
                 }
             }
         } catch {
+            await handleWriteError(error, for: device)
             return
         }
 
+        guard connectionState.connectedDevice?.id == device.id else { return }
+        consecutiveWriteErrors = 0
         let sentAt = environment.clock.now
         if sendGeneration == capturedGeneration {
             lastSentOutput = finalized.wireRGB

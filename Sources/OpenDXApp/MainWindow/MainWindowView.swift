@@ -54,6 +54,11 @@ struct MainWindowView: View {
         .background(Color(red: 0.10, green: 0.11, blue: 0.14))
     }
 
+    private var isConnecting: Bool {
+        if case .connecting = session.connectionState { return true }
+        return false
+    }
+
     @ViewBuilder
     private var connectionPill: some View {
         HStack(spacing: 8) {
@@ -73,11 +78,17 @@ struct MainWindowView: View {
                             Task { try? await session.connect(to: device) }
                         } label: {
                             HStack {
-                                Text("\(device.name) (\(device.transportKind.displayName))")
+                                Text(device.menuLabel(among: session.attachedDevices))
                                 if session.connectionState.connectedDevice?.id == device.id {
                                     Image(systemName: "checkmark")
                                 }
                             }
+                        }
+                    }
+                    if session.connectionState.isConnected {
+                        Divider()
+                        Button("Disconnect", role: .destructive) {
+                            Task { await session.disconnect() }
                         }
                     }
                 } label: {
@@ -86,9 +97,11 @@ struct MainWindowView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .frame(width: 18)
+                .disabled(isConnecting)
+                .help("Switch active USB controller")
             }
 
-            Button(session.connectionState.isConnected ? "Disconnect" : "Connect") {
+            Button(connectButtonTitle) {
                 Task {
                     if session.connectionState.isConnected {
                         await session.disconnect()
@@ -99,12 +112,20 @@ struct MainWindowView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(!session.connectionState.isConnected && session.attachedDevices.isEmpty)
+            .disabled(isConnecting || (!session.connectionState.isConnected && session.attachedDevices.isEmpty))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 5)
         .background(Color.white.opacity(0.06), in: Capsule())
         .overlay(Capsule().strokeBorder(Color.white.opacity(0.1), lineWidth: 1))
+    }
+
+    private var connectButtonTitle: String {
+        switch session.connectionState {
+        case .connected: return "Disconnect"
+        case .connecting: return "Connecting…"
+        case .disconnected: return "Connect"
+        }
     }
 
     private var statusDotColor: Color {
