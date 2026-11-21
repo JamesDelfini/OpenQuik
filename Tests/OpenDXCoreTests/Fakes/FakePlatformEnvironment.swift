@@ -1,0 +1,387 @@
+import Foundation
+import os
+import OpenDXCore
+
+final class FakeCancellableToken: CancellableToken, Sendable {
+    private let onCancel: @Sendable () -> Void
+    private let cancelled = OSAllocatedUnfairLock(initialState: false)
+
+    init(onCancel: @escaping @Sendable () -> Void = {}) {
+        self.onCancel = onCancel
+    }
+
+    var isCancelled: Bool {
+        cancelled.withLock { $0 }
+    }
+
+    func cancel() {
+        let shouldFire = cancelled.withLock { state -> Bool in
+            if state { return false }
+            state = true
+            return true
+        }
+        if shouldFire {
+            onCancel()
+        }
+    }
+}
+
+final class FakeClock: ClockAdapter, Sendable {
+    private struct ScheduledItem {
+        let id: UInt64
+        let fireTime: TimeInterval
+        let action: @Sendable () -> Void
+        var cancelled: Bool = false
+    }
+
+    private struct State {
+        var now: TimeInterval
+        var nextID: UInt64 = 1
+        var recordedSleepsMilliseconds: [Int] = []
+        var oneShotTimers: [ScheduledItem] = []
+        var repeatingIntervalsMilliseconds: [Int] = []
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(initialTime: TimeInterval = 100.0) {
+        self.state = OSAllocatedUnfairLock(initialState: State(now: initialTime))
+    }
+
+    var now: TimeInterval {
+        state.withLock { $0.now }
+    }
+
+    var recordedSleepsMilliseconds: [Int] {
+        state.withLock { $0.recordedSleepsMilliseconds }
+    }
+
+    var repeatingIntervalsMilliseconds: [Int] {
+        state.withLock { $0.repeatingIntervalsMilliseconds }
+    }
+
+    func clearRecordedSleeps() {
+        state.withLock { $0.recordedSleepsMilliseconds.removeAll() }
+    }
+
+    func advance(by seconds: TimeInterval) {
+        let dueActions: [@Sendable () -> Void] = state.withLock { s in
+            s.now += seconds
+            var ready: [@Sendable () -> Void] = []
+            var remaining: [ScheduledItem] = []
+            for item in s.oneShotTimers {
+                if item.cancelled { continue }
+                if item.fireTime <= s.now + 1e-9 {
+                    ready.append(item.action)
+                } else {
+                    remaining.append(item)
+                }
+            }
+            s.oneShotTimers = remaining
+            return ready
+        }
+        for action in dueActions {
+            action()
+        }
+    }
+
+    func sleep(milliseconds: Int) async {
+        state.withLock { s in
+            s.recordedSleepsMilliseconds.append(milliseconds)
+        }
+        advance(by: Double(milliseconds) / 1000.0)
+        await Task.yield()
+    }
+
+    func scheduleRepeating(
+        intervalMilliseconds: Int,
+        action: @escaping @Sendable () -> Void
+    ) -> any CancellableToken {
+        state.withLock { s in
+            s.repeatingIntervalsMilliseconds.append(intervalMilliseconds)
+        }
+        return FakeCancellableToken()
+    }
+
+    func scheduleOnce(
+        delayMilliseconds: Int,
+        action: @escaping @Sendable () -> Void
+    ) -> any CancellableToken {
+        let id = state.withLock { s -> UInt64 in
+            let id = s.nextID
+            s.nextID += 1
+            s.oneShotTimers.append(
+                ScheduledItem(
+                    id: id,
+                    fireTime: s.now + Double(delayMilliseconds) / 1000.0,
+                    action: action
+                )
+            )
+            return id
+        }
+        return FakeCancellableToken { [weak self] in
+            self?.state.withLock { s in
+                if let idx = s.oneShotTimers.firstIndex(where: { $0.id == id }) {
+                    s.oneShotTimers[idx].cancelled = true
+                }
+            }
+        }
+    }
+}
+
+final class FakeSettingsStore: SettingsStore, Sendable {
+    private struct State {
+        var storedData: Data?
+        var saveCount: Int = 0
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(initialData: Data? = nil) {
+        self.state = OSAllocatedUnfairLock(initialState: State(storedData: initialData))
+    }
+
+    var storedData: Data? {
+        state.withLock { $0.storedData }
+    }
+
+    var saveCount: Int {
+        state.withLock { $0.saveCount }
+    }
+
+    func load() -> Data? {
+        state.withLock { $0.storedData }
+    }
+
+    func save(_ data: Data) {
+        state.withLock { s in
+            s.storedData = data
+            s.saveCount += 1
+        }
+    }
+}
+
+final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
+    private struct State {
+        var devices: [USBDeviceDescriptor] = []
+        var openedDevice: USBDeviceDescriptor?
+        var eventHandler: (@Sendable (ControllerTransportEvent) -> Void)?
+        var sentHIDReports: [[UInt8]] = []
+        var sentSerialFrames: [[UInt8]] = []
+        var onSendHID: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?
+        var onSendSerial: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?
+        var holdWrites: Bool = false
+        var heldWriteContinuations: [CheckedContinuation<Void, Never>] = []
+        var inFlightWriteCount: Int = 0
+        var discoveryStarted: Bool = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init(devices: [USBDeviceDescriptor] = []) {
+        state.withLock { $0.devices = devices }
+    }
+
+    var attachedDevices: [USBDeviceDescriptor] {
+        state.withLock { $0.devices }
+    }
+
+    var openedDevice: USBDeviceDescriptor? {
+        state.withLock { $0.openedDevice }
+    }
+
+    var sentHIDReports: [[UInt8]] {
+        state.withLock { $0.sentHIDReports }
+    }
+
+    var sentSerialFrames: [[UInt8]] {
+        state.withLock { $0.sentSerialFrames }
+    }
+
+    var inFlightWriteCount: Int {
+        state.withLock { $0.inFlightWriteCount }
+    }
+
+    var discoveryStarted: Bool {
+        state.withLock { $0.discoveryStarted }
+    }
+
+    func clearSent() {
+        state.withLock { s in
+            s.sentHIDReports.removeAll()
+            s.sentSerialFrames.removeAll()
+        }
+    }
+
+    func setHoldWrites(_ hold: Bool) {
+        state.withLock { $0.holdWrites = hold }
+    }
+
+    func releaseNextHeldWrite() {
+        let cont: CheckedContinuation<Void, Never>? = state.withLock { s in
+            guard !s.heldWriteContinuations.isEmpty else { return nil }
+            return s.heldWriteContinuations.removeFirst()
+        }
+        cont?.resume()
+    }
+
+    func releaseAllHeldWrites() {
+        let conts: [CheckedContinuation<Void, Never>] = state.withLock { s in
+            let all = s.heldWriteContinuations
+            s.heldWriteContinuations.removeAll()
+            return all
+        }
+        for c in conts { c.resume() }
+    }
+
+    func setOnSendHID(_ handler: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) {
+        state.withLock { $0.onSendHID = handler }
+    }
+
+    func setOnSendSerial(_ handler: (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) {
+        state.withLock { $0.onSendSerial = handler }
+    }
+
+    func emit(_ event: ControllerTransportEvent) {
+        let handler = state.withLock { s -> (@Sendable (ControllerTransportEvent) -> Void)? in
+            if case let .devicesChanged(devices) = event {
+                s.devices = devices
+            }
+            return s.eventHandler
+        }
+        handler?(event)
+    }
+
+    func setEventHandler(_ handler: @escaping @Sendable (ControllerTransportEvent) -> Void) {
+        state.withLock { $0.eventHandler = handler }
+    }
+
+    func startDiscovery() {
+        state.withLock { $0.discoveryStarted = true }
+    }
+
+    func stopDiscovery() {
+        state.withLock { $0.discoveryStarted = false }
+    }
+
+    func open(device: USBDeviceDescriptor) async throws {
+        state.withLock { $0.openedDevice = device }
+    }
+
+    func close() async {
+        state.withLock { $0.openedDevice = nil }
+    }
+
+    func sendHIDOutputReport(_ report: [UInt8]) async throws {
+        let (shouldHold, hook) = state.withLock { s -> (Bool, (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) in
+            s.inFlightWriteCount += 1
+            s.sentHIDReports.append(report)
+            return (s.holdWrites, s.onSendHID)
+        }
+        defer {
+            state.withLock { $0.inFlightWriteCount -= 1 }
+        }
+        if shouldHold {
+            await withCheckedContinuation { cont in
+                state.withLock { $0.heldWriteContinuations.append(cont) }
+            }
+        }
+        hook?(report, self)
+    }
+
+    func sendSerialBytes(_ bytes: [UInt8]) async throws {
+        let (shouldHold, hook) = state.withLock { s -> (Bool, (@Sendable ([UInt8], FakeControllerTransport) -> Void)?) in
+            s.inFlightWriteCount += 1
+            s.sentSerialFrames.append(bytes)
+            return (s.holdWrites, s.onSendSerial)
+        }
+        defer {
+            state.withLock { $0.inFlightWriteCount -= 1 }
+        }
+        if shouldHold {
+            await withCheckedContinuation { cont in
+                state.withLock { $0.heldWriteContinuations.append(cont) }
+            }
+        }
+        hook?(bytes, self)
+    }
+}
+
+final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
+    func authorizationStatus(for source: AudioInputKind) -> PermissionStatus { .notDetermined }
+    func requestAuthorization(for source: AudioInputKind) async -> Bool { false }
+    func startCapture(source: AudioInputKind, handler: @escaping @Sendable (AudioPCMChunk) -> Void) async throws {}
+    func stopCapture() async {}
+}
+
+final class FakeScreenCapture: ScreenCaptureAdapter, Sendable {
+    func preflightPermission() -> Bool { false }
+    func listDisplays() async throws -> [DisplayDescriptor] { [] }
+    func setDisplayChangeHandler(_ handler: @escaping @Sendable ([DisplayDescriptor]) -> Void) {}
+    func startCapture(
+        displayID: UInt32,
+        fps: Int,
+        frameHandler: @escaping @Sendable (ScreenFrame) -> Void,
+        errorHandler: @escaping @Sendable (String) -> Void
+    ) async throws {}
+    func stopCapture() async {}
+}
+
+final class FakeSystemLifecycle: SystemLifecycleAdapter, Sendable {
+    private struct State {
+        var streamingActivityActive: Bool = false
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var streamingActivityActive: Bool {
+        state.withLock { $0.streamingActivityActive }
+    }
+
+    var launchAtLoginStatus: LaunchAtLoginStatus { .disabled }
+    func setLaunchAtLogin(_ enabled: Bool) throws {}
+    func setEventHandler(_ handler: @escaping @Sendable (SystemLifecycleEvent) -> Void) {}
+    func startObserving() {}
+    func stopObserving() {}
+    func beginStreamingActivity(reason: String) {
+        state.withLock { $0.streamingActivityActive = true }
+    }
+    func endStreamingActivity() {
+        state.withLock { $0.streamingActivityActive = false }
+    }
+}
+
+struct TestHarness {
+    let transport: FakeControllerTransport
+    let audio: FakeAudioCapture
+    let screen: FakeScreenCapture
+    let lifecycle: FakeSystemLifecycle
+    let store: FakeSettingsStore
+    let clock: FakeClock
+    let environment: PlatformEnvironment
+
+    init(
+        devices: [USBDeviceDescriptor] = [],
+        initialSettingsData: Data? = nil,
+        initialTime: TimeInterval = 100.0
+    ) {
+        self.transport = FakeControllerTransport(devices: devices)
+        self.audio = FakeAudioCapture()
+        self.screen = FakeScreenCapture()
+        self.lifecycle = FakeSystemLifecycle()
+        self.store = FakeSettingsStore(initialData: initialSettingsData)
+        self.clock = FakeClock(initialTime: initialTime)
+        self.environment = PlatformEnvironment(
+            controllerTransport: transport,
+            audioCapture: audio,
+            screenCapture: screen,
+            systemLifecycle: lifecycle,
+            settingsStore: store,
+            clock: clock
+        )
+    }
+
+    @MainActor
+    func makeSession() -> OpenDXSession {
+        OpenDXSession(environment: environment)
+    }
+}
