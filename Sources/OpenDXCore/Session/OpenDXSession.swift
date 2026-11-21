@@ -20,7 +20,9 @@ public final class OpenDXSession {
     private let rxBuffer = OSAllocatedUnfairLock(initialState: [UInt8]())
     private var sequence = SequenceGenerator()
     private var renderers: [LightingMode: any ModeRenderer] = [
-        .staticColor: StaticColorRenderer()
+        .staticColor: StaticColorRenderer(),
+        .gradient: GradientRenderer(),
+        .effects: SoftwareEffectsRenderer()
     ]
     private var elapsedTime: Double = 0
     private var lastTickTime: TimeInterval?
@@ -327,6 +329,10 @@ public final class OpenDXSession {
         renderers[mode] = renderer
     }
 
+    public func resetRenderer(for mode: LightingMode) {
+        renderers[mode]?.reset()
+    }
+
     public func setMode(_ mode: LightingMode) {
         settings.mode = mode
         invalidateFrameCache()
@@ -378,9 +384,15 @@ public final class OpenDXSession {
 
     public func setLEDCount(_ count: Int) {
         let clamped = max(1, min(253, count))
+        let changed = settings.ledCount != clamped
         settings.ledCount = clamped
         if previewColors.count != clamped {
             previewColors = Array(repeating: .black, count: clamped)
+        }
+        if changed {
+            for mode in renderers.keys {
+                renderers[mode]?.reset()
+            }
         }
         invalidateFrameCache()
         scheduleSettingsSave()
