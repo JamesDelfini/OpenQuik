@@ -864,4 +864,55 @@ struct MusicSyncTests {
         #expect(harnessMic.audio.startedSources == [.microphone])
         #expect(sessionMic.isMusicCaptureRunning == true)
     }
+
+    @Test("Switching to manual Hardware effect or powering off suppresses pcdevice 0x98 computer-rhythm packets")
+    func manualHardwareEffectAndPowerOffSuppress0x98Feed() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setMusicSource(.pcdevice)
+        await session.setControllerMusicEffectIndex(7)
+        await session.startMusicSync(userInitiated: true)
+
+        // Confirm 0x98 emits while pcdevice is active and powered on
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Powering off suppresses 0x98 packets
+        harness.transport.clearSent()
+        session.setPower(false)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Power back on -> 0x98 resumes
+        session.setPower(true)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+
+        // Sending a manual Hardware effect (type=2, index=1) clears hardwareMusicSyncActive and stops 0x98 bleed
+        await session.sendHardwareEffect(type: 2, index: 1)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(!harness.transport.sentSerialFrames.contains(where: { $0.count >= 5 && $0[4] == 0x98 }))
+    }
 }

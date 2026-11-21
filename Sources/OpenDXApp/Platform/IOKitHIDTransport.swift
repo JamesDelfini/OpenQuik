@@ -159,7 +159,16 @@ final class IOKitHIDTransport: @unchecked Sendable {
             )
         }
 
-        let openResult = IOHIDDeviceOpen(hidDevice, IOOptionBits(kIOHIDOptionsTypeNone))
+        // Prefer exclusive ownership of the vendor lighting collection (0xFF00 / 1) so other
+        // HID clients (e.g. a lingering browser OpenDX tab) cannot interleave conflicting frames;
+        // fall back cleanly to shared open if seizure is unavailable.
+        let seizeResult = IOHIDDeviceOpen(hidDevice, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
+        let openResult: IOReturn
+        if seizeResult == kIOReturnSuccess {
+            openResult = seizeResult
+        } else {
+            openResult = IOHIDDeviceOpen(hidDevice, IOOptionBits(kIOHIDOptionsTypeNone))
+        }
         guard openResult == kIOReturnSuccess else {
             throw USBTransportError.openFailed(
                 deviceName: descriptor.name,

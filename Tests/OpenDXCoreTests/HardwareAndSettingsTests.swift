@@ -532,4 +532,69 @@ struct HardwareAndSettingsTests {
         #expect(keepAliveEntry.message.hasPrefix("TX 53 43"))
         #expect(abs(keepAliveEntry.timestamp - (shiftedWall + 1.1)) < 1e-6)
     }
+
+    @Test("Master power toggle while in Hardware mode sends RB 0x97 on power-off and restores RB 0x85 on power-on")
+    func masterPowerToggleInHardwareModeSends0x97AndRestores0x85() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+
+        // 1. Enter manual Hardware mode with type=2, index=5
+        await session.sendHardwareEffect(type: 2, index: 5)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.power == true)
+        harness.transport.clearSent()
+
+        // 2. Toggle Power Off -> must emit RB 0x97 (turnOffLight)
+        session.togglePower()
+        #expect(session.settings.power == false)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        try #require(harness.transport.sentSerialFrames.count == 1)
+        let offFrame = harness.transport.sentSerialFrames[0]
+        #expect(offFrame.count == 6)
+        #expect(Array(offFrame[0..<3]) == [0x52, 0x42, 0x06])
+        #expect(offFrame[4] == 0x97)
+
+        // 3. Toggle Power On -> must restore RB 0x85 [2, 5]
+        harness.transport.clearSent()
+        session.togglePower()
+        #expect(session.settings.power == true)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        try #require(harness.transport.sentSerialFrames.count == 1)
+        let onFrame = harness.transport.sentSerialFrames[0]
+        #expect(onFrame.count == 8)
+        #expect(Array(onFrame[0..<3]) == [0x52, 0x42, 0x08])
+        #expect(Array(onFrame[4..<7]) == [0x85, 0x02, 0x05])
+
+        // 4. Power Off/On while controller music sync (.device) is active restores RB 0x85 [3, devMusicIdx]
+        session.setMusicSource(.device)
+        await session.setControllerMusicEffectIndex(9)
+        await session.startMusicSync(userInitiated: true)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == true)
+
+        harness.transport.clearSent()
+        session.setPower(false)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        #expect(harness.transport.sentSerialFrames.last?[4] == 0x97)
+
+        harness.transport.clearSent()
+        session.setPower(true)
+        for _ in 0..<20 {
+            if !harness.transport.sentSerialFrames.isEmpty { break }
+            await Task.yield()
+        }
+        let restoredMusic = try #require(harness.transport.sentSerialFrames.last)
+        #expect(restoredMusic.count == 8)
+        #expect(Array(restoredMusic[4..<7]) == [0x85, 0x03, 0x09])
+    }
 }

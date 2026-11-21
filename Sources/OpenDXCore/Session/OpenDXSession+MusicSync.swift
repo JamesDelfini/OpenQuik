@@ -165,7 +165,7 @@ extension OpenDXSession {
         settings.devMusicIdx = clamped
         scheduleSettingsSave()
 
-        let shouldSendLive = settings.mode == .hardware && (
+        let shouldSendLive = settings.mode == .hardware && settings.hardwareMusicSyncActive && settings.power && (
             (settings.musicSrc == .device && musicSyncStatus.isControllerMicActive)
                 || (settings.musicSrc == .pcdevice && isMusicCaptureRunning)
         )
@@ -221,6 +221,8 @@ extension OpenDXSession {
         settings.devMusicIdx = idx
         settings.mode = .hardware
         settings.hardwareMusicSyncActive = true
+        isHardwareLightTurnedOff = false
+        hardwarePowerGeneration &+= 1
         pendingDeviceMusicAutoResume = false
         renderKernel.resetMusicStopped()
         await sendControllerMusicEffect(index: idx)
@@ -353,6 +355,8 @@ extension OpenDXSession {
             settings.devMusicIdx = idx
             settings.mode = .hardware
             settings.hardwareMusicSyncActive = true
+            isHardwareLightTurnedOff = false
+            hardwarePowerGeneration &+= 1
             await sendControllerMusicEffect(index: idx)
         } else {
             settings.mode = .music
@@ -365,6 +369,8 @@ extension OpenDXSession {
 
     internal func tickMusicHardwareFeedIfNeeded(now: TimeInterval, offloadCompute: Bool = false) async {
         guard isMusicCaptureRunning,
+              settings.power,
+              settings.hardwareMusicSyncActive,
               settings.musicSrc == .pcdevice,
               settings.mode == .hardware,
               let device = connectionState.connectedDevice,
@@ -381,6 +387,8 @@ extension OpenDXSession {
                 effectIndex: settings.devMusicIdx
             )
             guard isMusicCaptureRunning,
+                  settings.power,
+                  settings.hardwareMusicSyncActive,
                   settings.musicSrc == .pcdevice,
                   settings.mode == .hardware,
                   connectionState.connectedDevice?.id == device.id,

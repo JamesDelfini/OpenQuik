@@ -39,7 +39,11 @@ extension OpenDXSession {
         let clampedIndex = max(0, min(255, index ?? hardwareState.effectIndex))
         hardwareState.effectType = clampedType
         hardwareState.effectIndex = clampedIndex
+        hardwarePowerGeneration &+= 1
         isHardwareLightTurnedOff = false
+        if !settings.power {
+            settings.power = true
+        }
         setMode(.hardware)
         do {
             try await sendRawRBCommand(

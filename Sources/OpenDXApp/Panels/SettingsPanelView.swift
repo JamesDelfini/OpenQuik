@@ -1,9 +1,11 @@
+import AppKit
 import ServiceManagement
 import SwiftUI
 import OpenDXCore
 
 struct SettingsPanelView: View {
     let session: OpenDXSession
+    @State private var didCopyDebugLog = false
 
     private static let logTimeFormat: Date.FormatStyle = Date.FormatStyle()
         .hour(.twoDigits(amPM: .omitted))
@@ -473,6 +475,14 @@ struct SettingsPanelView: View {
                 Spacer()
 
                 if session.settings.log && !session.debugLog.isEmpty {
+                    Button {
+                        copyDebugLogToPasteboard()
+                    } label: {
+                        Label(didCopyDebugLog ? "Copied" : "Copy", systemImage: didCopyDebugLog ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
                     Button("Clear") {
                         session.clearDebugLog()
                     }
@@ -519,6 +529,20 @@ struct SettingsPanelView: View {
             }
         }
         .panelCard()
+    }
+
+    private func copyDebugLogToPasteboard() {
+        let text = session.debugLog.map { entry in
+            let timestampText = Date(timeIntervalSince1970: entry.timestamp).formatted(Self.logTimeFormat)
+            return "\(timestampText) \(entry.message)"
+        }.joined(separator: "\n")
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        didCopyDebugLog = true
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            didCopyDebugLog = false
+        }
     }
 
     private func debugLogRow(_ entry: DebugLogEntry) -> some View {

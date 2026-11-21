@@ -32,6 +32,7 @@ public final class OpenDXSession {
     internal var pendingDeviceMusicAutoResume: Bool = false
     internal var pendingHardwareEffectRestore: HardwareEffectSnapshot?
     internal var isHardwareLightTurnedOff: Bool = false
+    internal var hardwarePowerGeneration: UInt64 = 0
     internal var preSleepSnapshot: PreSleepSnapshot?
     internal var sleepSuspendedStreaming: Bool = false
     internal var isStreamingActivityAsserted: Bool = false
@@ -286,6 +287,7 @@ public final class OpenDXSession {
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
         pendingHardwareEffectRestore = nil
+        hardwarePowerGeneration &+= 1
         if mode != .hardware {
             isHardwareLightTurnedOff = false
         }
@@ -294,9 +296,56 @@ public final class OpenDXSession {
     }
 
     public func setPower(_ power: Bool) {
+        let changed = settings.power != power
         settings.power = power
         invalidateFrameCache()
         scheduleSettingsSave()
+
+        guard settings.mode == .hardware,
+              changed || (power && isHardwareLightTurnedOff) else {
+            return
+        }
+        hardwarePowerGeneration &+= 1
+        let targetGen = hardwarePowerGeneration
+        let shouldRestoreMusic = settings.hardwareMusicSyncActive
+        let musicIdx = settings.devMusicIdx
+        let effectType = hardwareState.effectType
+        let effectIndex = hardwareState.effectIndex
+        isHardwareLightTurnedOff = !power
+
+        guard connectionState.isConnected, !isSystemAsleep, !isTerminating else {
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self,
+                  self.hardwarePowerGeneration == targetGen,
+                  self.settings.mode == .hardware,
+                  self.settings.power == power,
+                  !self.isSystemAsleep,
+                  !self.isTerminating else {
+                return
+            }
+            if power {
+                let payload: [UInt8] = shouldRestoreMusic
+                    ? [3, UInt8(max(0, min(255, musicIdx)) & 0xFF)]
+                    : [UInt8(max(0, min(255, effectType))), UInt8(max(0, min(255, effectIndex)))]
+                do {
+                    try await self.sendRawRBCommand(action: .setLedEffect, payload: payload)
+                } catch {
+                    let message = "Failed to restore hardware light on power-on: \(error.localizedDescription)"
+                    self.statusMessage = message
+                    self.appendDebugLog(message)
+                }
+            } else {
+                do {
+                    try await self.sendRawRBCommand(action: .turnOffLight, payload: [])
+                } catch {
+                    let message = "Failed to turn off hardware light: \(error.localizedDescription)"
+                    self.statusMessage = message
+                    self.appendDebugLog(message)
+                }
+            }
+        }
     }
 
     public func togglePower() {
