@@ -569,6 +569,16 @@ final class FakeScreenCapture: ScreenCaptureAdapter, Sendable {
 final class FakeSystemLifecycle: SystemLifecycleAdapter, Sendable {
     private struct State {
         var streamingActivityActive: Bool = false
+        var beginActivityReasons: [String] = []
+        var endActivityCount: Int = 0
+        var launchAtLoginStatus: LaunchAtLoginStatus = .disabled
+        var nextStatusAfterEnable: LaunchAtLoginStatus = .enabled
+        var setLaunchAtLoginCalls: [Bool] = []
+        var setLaunchAtLoginError: (any Error)?
+        var eventHandler: (@Sendable (SystemLifecycleEvent) -> Void)?
+        var isObserving: Bool = false
+        var startObservingCount: Int = 0
+        var stopObservingCount: Int = 0
     }
     private let state = OSAllocatedUnfairLock(initialState: State())
 
@@ -576,16 +586,95 @@ final class FakeSystemLifecycle: SystemLifecycleAdapter, Sendable {
         state.withLock { $0.streamingActivityActive }
     }
 
-    var launchAtLoginStatus: LaunchAtLoginStatus { .disabled }
-    func setLaunchAtLogin(_ enabled: Bool) throws {}
-    func setEventHandler(_ handler: @escaping @Sendable (SystemLifecycleEvent) -> Void) {}
-    func startObserving() {}
-    func stopObserving() {}
-    func beginStreamingActivity(reason: String) {
-        state.withLock { $0.streamingActivityActive = true }
+    var beginActivityReasons: [String] {
+        state.withLock { $0.beginActivityReasons }
     }
+
+    var endActivityCount: Int {
+        state.withLock { $0.endActivityCount }
+    }
+
+    var isObserving: Bool {
+        state.withLock { $0.isObserving }
+    }
+
+    var startObservingCount: Int {
+        state.withLock { $0.startObservingCount }
+    }
+
+    var stopObservingCount: Int {
+        state.withLock { $0.stopObservingCount }
+    }
+
+    var setLaunchAtLoginCalls: [Bool] {
+        state.withLock { $0.setLaunchAtLoginCalls }
+    }
+
+    var launchAtLoginStatus: LaunchAtLoginStatus {
+        state.withLock { $0.launchAtLoginStatus }
+    }
+
+    func setSimulatedLaunchAtLoginStatus(_ status: LaunchAtLoginStatus) {
+        state.withLock { $0.launchAtLoginStatus = status }
+    }
+
+    func setNextStatusAfterEnable(_ status: LaunchAtLoginStatus) {
+        state.withLock { $0.nextStatusAfterEnable = status }
+    }
+
+    func setLaunchAtLoginError(_ error: (any Error)?) {
+        state.withLock { $0.setLaunchAtLoginError = error }
+    }
+
+    func emit(_ event: SystemLifecycleEvent) {
+        let handler = state.withLock { $0.eventHandler }
+        handler?(event)
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) throws {
+        let errorToThrow: (any Error)? = state.withLock { s in
+            s.setLaunchAtLoginCalls.append(enabled)
+            if let err = s.setLaunchAtLoginError {
+                return err
+            }
+            s.launchAtLoginStatus = enabled ? s.nextStatusAfterEnable : .disabled
+            return nil
+        }
+        if let errorToThrow {
+            throw errorToThrow
+        }
+    }
+
+    func setEventHandler(_ handler: @escaping @Sendable (SystemLifecycleEvent) -> Void) {
+        state.withLock { $0.eventHandler = handler }
+    }
+
+    func startObserving() {
+        state.withLock { s in
+            s.isObserving = true
+            s.startObservingCount += 1
+        }
+    }
+
+    func stopObserving() {
+        state.withLock { s in
+            s.isObserving = false
+            s.stopObservingCount += 1
+        }
+    }
+
+    func beginStreamingActivity(reason: String) {
+        state.withLock { s in
+            s.streamingActivityActive = true
+            s.beginActivityReasons.append(reason)
+        }
+    }
+
     func endStreamingActivity() {
-        state.withLock { $0.streamingActivityActive = false }
+        state.withLock { s in
+            s.streamingActivityActive = false
+            s.endActivityCount += 1
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+import ServiceManagement
 import SwiftUI
 import OpenDXCore
 
@@ -63,6 +64,27 @@ struct SettingsPanelView: View {
         Binding(
             get: { session.settings.log },
             set: { session.setDebugLogEnabled($0) }
+        )
+    }
+
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { session.settings.launchAtLogin },
+            set: { session.setLaunchAtLogin($0) }
+        )
+    }
+
+    private var autoOffOnSleepBinding: Binding<Bool> {
+        Binding(
+            get: { session.settings.autoOffOnSleep },
+            set: { session.setAutoOffOnSleep($0) }
+        )
+    }
+
+    private var turnOffOnQuitBinding: Binding<Bool> {
+        Binding(
+            get: { session.settings.turnOffOnQuit },
+            set: { session.setTurnOffOnQuit($0) }
         )
     }
 
@@ -237,11 +259,127 @@ struct SettingsPanelView: View {
         )
     }
 
-    // MARK: - macOS Lifecycle Section (Ticket 07 Hook)
-    // Ticket 07 inserts Launch at Login, Auto-off on sleep, and Turn off on quit toggles here.
-    @ViewBuilder
+    // MARK: - macOS Lifecycle Section
+
     private var macOSLifecycleSection: some View {
-        EmptyView()
+        VStack(alignment: .leading, spacing: 16) {
+            Text("macOS & Startup")
+                .font(.headline)
+                .foregroundStyle(.white.opacity(0.9))
+
+            // Launch at Login (SMAppService)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text("Launch at Login")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.white)
+                            launchAtLoginStatusBadge
+                        }
+                        Text("Start \(AppBranding.displayName) quietly in the menu bar whenever you log into your Mac.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: launchAtLoginBinding)
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .disabled(session.launchAtLoginStatus == .unavailable)
+                }
+
+                if let message = session.launchAtLoginMessage, !message.isEmpty {
+                    HStack(alignment: .center, spacing: 8) {
+                        Text(message)
+                            .font(.caption)
+                            .foregroundStyle(session.launchAtLoginStatus == .unavailable ? Color.secondary : Color.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 8)
+                        if session.launchAtLoginStatus == .requiresApproval {
+                            Button("Open Login Items…") {
+                                SMAppService.openSystemSettingsLoginItems()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button("Refresh") {
+                                session.refreshLaunchAtLoginStatus()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            // Auto-off on Mac/display sleep & resume on wake
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Auto-off on Mac/display sleep & resume on wake")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                    Text("Turn off the LED strip and pause audio/screen capture on sleep, then restore your previous mode on wake.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: autoOffOnSleepBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+
+            Divider().overlay(Color.white.opacity(0.08))
+
+            // Turn strip off on Quit
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Turn strip off on Quit")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white)
+                    Text("Flush an all-black frame to power down the LED strip cleanly before exiting the app.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("", isOn: turnOffOnQuitBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+            }
+        }
+        .padding(16)
+        .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.08), lineWidth: 1)
+        )
+        .onAppear {
+            session.refreshLaunchAtLoginStatus()
+        }
+    }
+
+    @ViewBuilder
+    private var launchAtLoginStatusBadge: some View {
+        let (label, color): (String, Color) = {
+            switch session.launchAtLoginStatus {
+            case .enabled:
+                return ("Enabled", .green)
+            case .requiresApproval:
+                return ("Approval Needed", .orange)
+            case .disabled:
+                return ("Off", .secondary)
+            case .unavailable:
+                return ("App Bundle Only", .secondary)
+            }
+        }()
+
+        Text(label)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.14), in: Capsule())
     }
 
     private var deviceInfoCard: some View {

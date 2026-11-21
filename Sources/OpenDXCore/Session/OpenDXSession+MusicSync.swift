@@ -251,6 +251,8 @@ extension OpenDXSession {
         let idx = max(0, min(255, settings.devMusicIdx))
         settings.devMusicIdx = idx
         settings.mode = .hardware
+        settings.hardwareMusicSyncActive = true
+        pendingDeviceMusicAutoResume = false
         musicSyncEngine.resetStopped()
         await sendControllerMusicEffect(index: idx)
         musicSyncStatus = .controllerMicActive(effectIndex: idx)
@@ -259,7 +261,7 @@ extension OpenDXSession {
         scheduleSettingsSave()
     }
 
-    private func sendControllerMusicEffect(index: Int) async {
+    internal func sendControllerMusicEffect(index: Int) async {
         guard connectionState.isConnected else { return }
         let idxByte = UInt8(max(0, min(255, index)) & 0xFF)
         do {
@@ -276,11 +278,20 @@ extension OpenDXSession {
         isMusicCaptureRunning = false
         musicSyncStatus = .stopped
         musicSyncEngine.resetStopped()
+        settings.hardwareMusicSyncActive = false
+        pendingDeviceMusicAutoResume = false
         if settings.mode == .hardware {
             settings.mode = .music
         }
         invalidateFrameCache()
         scheduleSettingsSave()
+    }
+
+    internal func suspendMusicCaptureForLifecycle() async {
+        await environment.audioCapture.stopCapture()
+        isMusicCaptureRunning = false
+        musicSyncStatus = .stopped
+        musicSyncEngine.resetStopped()
     }
 
     private static let systemAudioPermissionMessage =
@@ -372,9 +383,11 @@ extension OpenDXSession {
             let idx = max(0, min(255, settings.devMusicIdx))
             settings.devMusicIdx = idx
             settings.mode = .hardware
+            settings.hardwareMusicSyncActive = true
             await sendControllerMusicEffect(index: idx)
         } else {
             settings.mode = .music
+            settings.hardwareMusicSyncActive = false
         }
 
         invalidateFrameCache()
