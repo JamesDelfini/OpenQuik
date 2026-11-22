@@ -30,6 +30,9 @@ public final class OpenDXSession {
     internal var lastMusicTelemetryUpdateTime: TimeInterval = -1
     internal var musicCaptureGeneration: UInt64 = 0
     internal var desiredMusicCaptureGeneration: UInt64?
+    internal var armedMusicWaitUserInitiated: Bool = false
+    internal var activeAudioTargetReconcileGeneration: UInt64?
+    internal var pendingAudioTargetReconcile: Bool = false
 
     internal let environment: PlatformEnvironment
     internal let screenSyncState = ScreenSyncState()
@@ -295,6 +298,9 @@ public final class OpenDXSession {
         if mode == .hardware && settings.mode != .hardware {
             hardwareState.previousMode = settings.mode
         }
+        if mode != .music {
+            disarmWaitingMusicSyncIfNeeded()
+        }
         settings.mode = mode
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
@@ -420,6 +426,7 @@ public final class OpenDXSession {
     }
 
     public func setStaticColor(_ color: LEDColor) {
+        disarmWaitingMusicSyncIfNeeded()
         settings.color = color
         settings.mode = .staticColor
         invalidateFrameCache()

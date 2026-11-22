@@ -225,7 +225,7 @@ struct MusicDimmingCard: View {
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
                 if !session.isMusicCaptureRunning {
-                    Text("Stopped")
+                    Text(session.musicSyncStatus.isWaitingForTarget ? session.musicSyncStatus.badgeText : "Stopped")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

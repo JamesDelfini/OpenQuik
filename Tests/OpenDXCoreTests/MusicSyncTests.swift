@@ -1509,7 +1509,7 @@ struct MusicSyncTests {
         #expect(harness.audio.startedCaptures.count == capturesBeforeDeviceTargetEdit)
         #expect(session.musicSyncStatus == .controllerMicActive(effectIndex: 4))
 
-        // 6. If adapter reports waitingForTarget (app has no Core Audio process yet), permission is NOT falsely confirmed
+        // 6. If adapter reports waitingForTarget (app has no Core Audio process yet), enter armed wait without confirming permission
         let waitHarness = TestHarness()
         waitHarness.audio.setStartResult(.waitingForTarget)
         let waitSession = waitHarness.makeSession()
@@ -1517,12 +1517,10 @@ struct MusicSyncTests {
         await waitSession.selectAudioTarget(spotify)
         await waitSession.startMusicSync()
         #expect(waitSession.isMusicCaptureRunning == false)
+        #expect(waitSession.isMusicSyncActive == true)
         #expect(waitSession.settings.hasConfirmedSystemAudioPermission == false)
-        if case let .unavailable(message) = waitSession.musicSyncStatus {
-            #expect(message.contains("Spotify"))
-        } else {
-            Issue.record("Expected unavailable status when no active audio process exists, got \(waitSession.musicSyncStatus)")
-        }
+        #expect(waitSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(waitSession.musicSyncStatus.badgeText == "Waiting for Spotify…")
     }
 
     @Test("Changing Audio Target while pc or pcdevice Music Sync is running hot-swaps the active tap live without Stop/Start")
@@ -1622,14 +1620,628 @@ struct MusicSyncTests {
         }
         await session.selectAudioTarget(offlineApp)
         #expect(session.isMusicCaptureRunning == false)
+        #expect(session.isMusicSyncActive == true)
         #expect(harness.audio.activeTarget == nil)
-        if case let .unavailable(message) = session.musicSyncStatus {
-            #expect(message.contains("Apple Music"))
-        } else {
-            Issue.record("Expected unavailable status after hot-swap to offline app, got \(session.musicSyncStatus)")
-        }
+        #expect(session.musicSyncStatus == .waitingForTarget(.pc, offlineApp))
+        #expect(session.musicSyncStatus.badgeText == "Waiting for Apple Music…")
         harness.clock.advance(by: 0.033)
         await session.renderTick()
         #expect(session.previewColors == Array(repeating: LEDColor.black, count: 6))
+    }
+
+    // MARK: - Slice 10: Armed Waiting State, Auto-Attach, Quit/Respawn Recovery & Race Cancellation
+
+    @Test("Starting pc or pcdevice Music Sync on an offline Audio Target arms Waiting for <App>… with dark LEDs, suppressed 0x98, deferred permission confirmation, and hot-swap out of wait")
+    func armedWaitingStateDarkLEDsSuppressed0x98AndDeferredPermission() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+
+        // 1. .pc source targeting offline Spotify -> armed wait, isActive == true, capture running == false, dark LEDs, permission unconfirmed
+        let pcHarness = TestHarness(devices: [Self.sampleSerialDevice])
+        pcHarness.audio.setStartResultHandler { _, target in
+            target == spotify ? .waitingForTarget : .attached
+        }
+        let pcSession = pcHarness.makeSession()
+        try await pcSession.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        pcSession.setLEDCount(4)
+        pcSession.setTransport(.sc)
+        pcSession.setStaticColor(.red)
+        await pcSession.renderTick()
+        pcHarness.transport.clearSent()
+
+        pcSession.setMusicSource(.pc)
+        await pcSession.selectAudioTarget(spotify)
+        await pcSession.startMusicSync(userInitiated: true)
+
+        #expect(pcSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(pcSession.musicSyncStatus.isActive == true)
+        #expect(pcSession.musicSyncStatus.isWaitingForTarget == true)
+        #expect(pcSession.musicSyncStatus.badgeText == "Waiting for Spotify…")
+        #expect(pcSession.isMusicSyncActive == true)
+        #expect(pcSession.isMusicCaptureRunning == false)
+        #expect(pcSession.statusMessage == nil)
+        #expect(pcSession.settings.mode == .music)
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(pcHarness.audio.activeTarget == nil)
+
+        // Render tick while waiting emits all-black LEDs on preview and wire (zero bleed)
+        pcHarness.clock.advance(by: 0.033)
+        await pcSession.renderTick()
+        #expect(pcSession.previewColors == Array(repeating: LEDColor.black, count: 4))
+        let darkPCFrame = try #require(pcHarness.transport.sentSerialFrames.last)
+        #expect(Array(darkPCFrame[6..<(darkPCFrame.count - 1)]) == [1, 0, 0, 0, 4])
+
+        // Hot-swapping from armed wait to a running target (Chrome) attaches immediately and confirms permission
+        await pcSession.selectAudioTarget(chrome)
+        #expect(pcSession.isMusicCaptureRunning == true)
+        #expect(pcSession.isMusicSyncActive == true)
+        #expect(pcSession.musicSyncStatus == .listening(.pc, chrome))
+        #expect(pcSession.musicSyncStatus.badgeText == "Listening · Google Chrome")
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == true)
+
+        // 2. .pcdevice source targeting offline Spotify -> armed wait, NO 0x85, NO 0x98, dark LEDs, permission unconfirmed
+        let devHarness = TestHarness(devices: [Self.sampleSerialDevice])
+        devHarness.audio.setStartResultHandler { _, target in
+            target == spotify ? .waitingForTarget : .attached
+        }
+        let devSession = devHarness.makeSession()
+        try await devSession.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        devSession.setLEDCount(4)
+        devSession.setTransport(.sc)
+        devSession.setMusicSource(.pcdevice)
+        await devSession.setControllerMusicEffectIndex(5)
+        await devSession.selectAudioTarget(spotify)
+        devHarness.transport.clearSent()
+
+        await devSession.startMusicSync(userInitiated: true)
+
+        #expect(devSession.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+        #expect(devSession.musicSyncStatus.isActive == true)
+        #expect(devSession.musicSyncStatus.badgeText == "Waiting for Spotify…")
+        #expect(devSession.isMusicSyncActive == true)
+        #expect(devSession.isMusicCaptureRunning == false)
+        #expect(devSession.statusMessage == nil)
+        #expect(devSession.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(devSession.settings.hardwareMusicSyncActive == false)
+        #expect(devSession.settings.mode == .music)
+        // Must NOT send controller onboard music mode (0x85) while still waiting for target
+        #expect(!devHarness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Render ticks while waiting in pcdevice send dark LEDs and suppress 0x98 packets completely
+        devHarness.clock.advance(by: 0.1)
+        await devSession.renderTick()
+        #expect(devSession.previewColors == Array(repeating: LEDColor.black, count: 4))
+        #expect(!devHarness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x98 })
+        let darkDevFrame = try #require(devHarness.transport.sentSerialFrames.last)
+        #expect(Array(darkDevFrame[6..<(darkDevFrame.count - 1)]) == [1, 0, 0, 0, 4])
+
+        // Hot-swapping from pcdevice waiting -> All Mac Audio attaches immediately, sends 0x85 [3, 5], confirms permission, streams 0x98
+        devHarness.transport.clearSent()
+        await devSession.selectAudioTarget(.allSystemAudio)
+        #expect(devSession.isMusicCaptureRunning == true)
+        #expect(devSession.musicSyncStatus == .listening(.pcdevice, .allSystemAudio))
+        #expect(devSession.settings.hasConfirmedSystemAudioPermission == true)
+        #expect(devSession.settings.mode == .hardware)
+        #expect(devSession.settings.hardwareMusicSyncActive == true)
+        #expect(devHarness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 5 })
+
+        devHarness.transport.clearSent()
+        devHarness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        devHarness.clock.advance(by: 0.05)
+        await devSession.renderTick()
+        #expect(devHarness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 5 })
+    }
+
+    private static func settle(maxYields: Int = 200, until condition: () -> Bool) async {
+        for _ in 0..<maxYields {
+            if condition() { return }
+            await Task.yield()
+        }
+    }
+
+    @Test("Armed Waiting for <App>… auto-attaches on app launch or audio output start for pc and pcdevice, defers permission confirmation until attached, and handles first-attach denial")
+    func armedWaitAutoAttachesOnTargetAppearanceAndHandlesFirstAttachPermission() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let spotifyIdle = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: false)
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+        let safariPlaying = AudioTargetApplication(bundleIdentifier: "com.apple.Safari", displayName: "Safari", isPlayingAudio: true)
+
+        // 1. .pc source: starts offline with unconfirmed permission -> ignores unrelated apps -> stays waiting when app is idle -> auto-attaches when audio process appears
+        let spotifyAudioReady = OSAllocatedUnfairLock(initialState: false)
+        let pcHarness = TestHarness(devices: [Self.sampleSerialDevice])
+        pcHarness.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return spotifyAudioReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let pcSession = pcHarness.makeSession()
+        try await pcSession.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        pcSession.setLEDCount(6)
+        pcSession.setMusicSource(.pc)
+        pcSession.setMusicStyle(.spectrum)
+        await pcSession.selectAudioTarget(spotify)
+        await pcSession.startMusicSync(userInitiated: true)
+
+        #expect(pcSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == false)
+        let startCallsAfterArm = pcHarness.audio.startedCaptures.count
+
+        // Unrelated app launching/playing does NOT trigger spurious startCapture or confirm permission
+        pcHarness.audio.emitTargetListChanged([safariPlaying])
+        for _ in 0..<30 { await Task.yield() }
+        #expect(pcSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(pcHarness.audio.startedCaptures.count == startCallsAfterArm)
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == false)
+
+        // Spotify opens idle (no Core Audio process yet) -> checks once, stays cleanly in Waiting for Spotify…, permission STILL false
+        pcHarness.audio.emitTargetListChanged([safariPlaying, spotifyIdle])
+        await Self.settle { pcHarness.audio.startedCaptures.count > startCallsAfterArm }
+        for _ in 0..<20 { await Task.yield() }
+        #expect(pcSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(pcSession.isMusicCaptureRunning == false)
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == false)
+
+        // Spotify begins audio output -> Core Audio process appears -> auto-attaches cleanly and confirms permission!
+        spotifyAudioReady.withLock { $0 = true }
+        pcHarness.audio.emitTargetListChanged([safariPlaying, spotifyPlaying])
+        await Self.settle { pcSession.isMusicCaptureRunning }
+
+        #expect(pcSession.isMusicCaptureRunning == true)
+        #expect(pcSession.musicSyncStatus == .listening(.pc, spotify))
+        #expect(pcSession.musicSyncStatus.badgeText == "Listening · Spotify")
+        #expect(pcSession.settings.hasConfirmedSystemAudioPermission == true)
+        #expect(pcHarness.audio.activeTarget == spotify)
+
+        // Attached tap animates LEDs cleanly
+        pcHarness.audio.pushPCM(Self.sineChunk(frequencyHz: 140.0, amplitude: 0.85))
+        pcHarness.clock.advance(by: 0.033)
+        await pcSession.renderTick()
+        #expect(pcSession.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        // 2. .pcdevice source: arms offline -> auto-attaches on target appearance -> sends 0x85 [3, idx] and streams 0x98
+        let devSpotifyReady = OSAllocatedUnfairLock(initialState: false)
+        let devHarness = TestHarness(devices: [Self.sampleSerialDevice])
+        devHarness.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return devSpotifyReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let devSession = devHarness.makeSession()
+        try await devSession.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        devSession.setLEDCount(4)
+        devSession.setMusicSource(.pcdevice)
+        await devSession.setControllerMusicEffectIndex(9)
+        await devSession.selectAudioTarget(spotify)
+        devHarness.transport.clearSent()
+
+        await devSession.startMusicSync(userInitiated: true)
+        #expect(devSession.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+        #expect(devSession.isMusicCaptureRunning == false)
+        #expect(!devHarness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        devSpotifyReady.withLock { $0 = true }
+        devHarness.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { devSession.isMusicCaptureRunning }
+
+        #expect(devSession.musicSyncStatus == .listening(.pcdevice, spotify))
+        #expect(devSession.musicSyncStatus.badgeText == "Streaming · 0x98 (Spotify)")
+        #expect(devSession.settings.hasConfirmedSystemAudioPermission == true)
+        #expect(devSession.settings.mode == .hardware)
+        #expect(devSession.settings.hardwareMusicSyncActive == true)
+        #expect(devHarness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 9 })
+
+        devHarness.transport.clearSent()
+        devHarness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        devHarness.clock.advance(by: 0.05)
+        await devSession.renderTick()
+        #expect(devHarness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 9 })
+
+        // 3. First-time user-initiated wait where macOS denies permission once target appears -> disarms cleanly
+        let deniedHarness = TestHarness()
+        deniedHarness.audio.setStartResult(.waitingForTarget)
+        let deniedSession = deniedHarness.makeSession()
+        deniedSession.setMusicSource(.pc)
+        await deniedSession.selectAudioTarget(spotify)
+        await deniedSession.startMusicSync(userInitiated: true)
+        #expect(deniedSession.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        deniedHarness.audio.setStartError(
+            AudioCaptureError.permissionDenied(.systemAudio, "System audio capture denied by macOS.")
+        )
+        deniedHarness.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { !deniedSession.isMusicSyncActive }
+
+        #expect(deniedSession.isMusicSyncActive == false)
+        #expect(deniedSession.isMusicCaptureRunning == false)
+        #expect(deniedSession.settings.hasConfirmedSystemAudioPermission == false)
+        if case let .permissionDenied(kind, message) = deniedSession.musicSyncStatus {
+            #expect(kind == .systemAudio)
+            #expect(message.contains("denied"))
+        } else {
+            Issue.record("Expected permissionDenied after first-attach denial, got \(deniedSession.musicSyncStatus)")
+        }
+    }
+
+    @Test("App quit, restart, and helper-process respawn cleanly tear down stale taps, return to Waiting with dark LEDs, and auto-reattach without affecting All Mac Audio")
+    func targetQuitRestartAndHelperRespawnRecovery() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+        let chromePlaying = AudioTargetApplication(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome", isPlayingAudio: true)
+        let chromeIdle = AudioTargetApplication(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome", isPlayingAudio: false)
+
+        // 1. .pc source: Spotify quits -> returns to Waiting for Spotify… with dark LEDs -> relaunches -> auto-reattaches
+        let spotifyReady = OSAllocatedUnfairLock(initialState: true)
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        harness.audio.setAvailableTargets([spotifyPlaying, chromePlaying])
+        harness.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return spotifyReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(4)
+        session.setTransport(.sc)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync(userInitiated: true)
+        #expect(session.musicSyncStatus == .listening(.pc, spotify))
+
+        // Confirm LEDs animate while listening
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 140.0, amplitude: 0.85))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        // Spotify quits -> target list no longer contains Spotify
+        let stopsBeforeQuit = harness.audio.stopCount
+        spotifyReady.withLock { $0 = false }
+        harness.transport.clearSent()
+        harness.audio.emitTargetListChanged([chromePlaying])
+        await Self.settle { session.musicSyncStatus == .waitingForTarget(.pc, spotify) }
+
+        #expect(harness.audio.stopCount > stopsBeforeQuit)
+        #expect(harness.audio.activeTarget == nil)
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(session.isMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(session.musicSyncStatus.badgeText == "Waiting for Spotify…")
+
+        // LEDs immediately go dark (zero bleed)
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 4))
+        let darkQuitFrame = try #require(harness.transport.sentSerialFrames.last)
+        #expect(Array(darkQuitFrame[6..<(darkQuitFrame.count - 1)]) == [1, 0, 0, 0, 4])
+
+        // Spotify restarts -> automatically re-attaches and animates LEDs
+        spotifyReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying, chromePlaying])
+        await Self.settle { session.musicSyncStatus == .listening(.pc, spotify) }
+
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(harness.audio.activeTarget == spotify)
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 140.0, amplitude: 0.85))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        // 2. .pcdevice source: Spotify quits -> dark LEDs & suppressed 0x98 -> restarts -> re-sends 0x85 & resumes 0x98
+        await session.selectMusicSource(.pcdevice)
+        await session.setControllerMusicEffectIndex(6)
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync(userInitiated: true)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, spotify))
+        #expect(session.settings.mode == .hardware)
+
+        spotifyReady.withLock { $0 = false }
+        harness.transport.clearSent()
+        harness.audio.emitTargetListChanged([chromePlaying])
+        await Self.settle { session.musicSyncStatus == .waitingForTarget(.pcdevice, spotify) }
+
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(session.settings.mode == .music)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        harness.clock.advance(by: 0.1)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 4))
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x98 })
+
+        harness.transport.clearSent()
+        spotifyReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying, chromePlaying])
+        await Self.settle { session.musicSyncStatus == .listening(.pcdevice, spotify) }
+
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == true)
+        #expect(harness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 })
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 6 })
+
+        // 3. Helper-process exit and respawn while Chrome stays open (never leaves availableAudioTargets)
+        let chromeHelperReady = OSAllocatedUnfairLock(initialState: true)
+        harness.audio.setStartResultHandler { _, target in
+            if target == chrome {
+                return chromeHelperReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        await session.selectMusicSource(.pc)
+        await session.selectAudioTarget(chrome)
+        await session.startMusicSync(userInitiated: true)
+        #expect(session.musicSyncStatus == .listening(.pc, chrome))
+
+        // 3a. Chrome audio helper exits while Chrome stays running -> tears down stale tap & returns to Waiting
+        chromeHelperReady.withLock { $0 = false }
+        let stopsBeforeHelperExit = harness.audio.stopCount
+        harness.audio.emitTargetProcessChanged("com.google.Chrome")
+        await Self.settle { session.musicSyncStatus == .waitingForTarget(.pc, chrome) }
+        #expect(harness.audio.stopCount > stopsBeforeHelperExit)
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(harness.audio.activeTarget == nil)
+
+        // Chrome helper respawns later -> auto-reattaches
+        chromeHelperReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying, chromeIdle])
+        await Self.settle { session.musicSyncStatus == .listening(.pc, chrome) }
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(harness.audio.activeTarget == chrome)
+
+        // 3b. Chrome helper respawns immediately in place -> tears down stale tap and re-attaches fresh tap seamlessly
+        let stopsBeforeRespawn = harness.audio.stopCount
+        let startsBeforeRespawn = harness.audio.startedCaptures.count
+        harness.audio.emitTargetProcessChanged("com.google.Chrome")
+        await Self.settle { harness.audio.startedCaptures.count > startsBeforeRespawn && session.isMusicCaptureRunning }
+        #expect(harness.audio.stopCount > stopsBeforeRespawn)
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: chrome))
+        #expect(session.musicSyncStatus == .listening(.pc, chrome))
+
+        // 3c. Unrelated app process change is ignored
+        let startsBeforeUnrelated = harness.audio.startedCaptures.count
+        let stopsBeforeUnrelated = harness.audio.stopCount
+        harness.audio.emitTargetProcessChanged("com.apple.Safari")
+        for _ in 0..<25 { await Task.yield() }
+        #expect(harness.audio.startedCaptures.count == startsBeforeUnrelated)
+        #expect(harness.audio.stopCount == stopsBeforeUnrelated)
+
+        // 3d. All Mac Audio tap is never torn down when individual apps quit or respawn
+        await session.selectAudioTarget(.allSystemAudio)
+        #expect(session.musicSyncStatus == .listening(.pc, .allSystemAudio))
+        let allStartsBefore = harness.audio.startedCaptures.count
+        let allStopsBefore = harness.audio.stopCount
+        harness.audio.emitTargetListChanged([])
+        harness.audio.emitTargetProcessChanged("com.spotify.client")
+        for _ in 0..<25 { await Task.yield() }
+        #expect(session.musicSyncStatus == .listening(.pc, .allSystemAudio))
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(harness.audio.startedCaptures.count == allStartsBefore)
+        #expect(harness.audio.stopCount == allStopsBefore)
+    }
+
+    @Test("Stopping Music Sync, switching Audio Source, or switching Lighting Mode away from Music cleanly disarms Waiting for <App>…")
+    func disarmWaitingOnStopSourceSwitchAndModeSwitch() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+        let display = DisplayDescriptor(
+            displayID: 1,
+            uuid: "main-display-uuid",
+            name: "Studio Display",
+            width: 2560,
+            height: 1440,
+            isMain: true
+        )
+
+        let spotifyReady = OSAllocatedUnfairLock(initialState: false)
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        harness.screen.setDisplays([display])
+        harness.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return spotifyReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+
+        // Helper to arm Waiting for Spotify…
+        func armSpotifyWait() async {
+            spotifyReady.withLock { $0 = false }
+            session.setMusicSource(.pc)
+            await session.selectAudioTarget(spotify)
+            await session.startMusicSync(userInitiated: true)
+            #expect(session.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        }
+
+        // 1. Stop disarms wait -> subsequent target arrival does NOT auto-attach
+        await armSpotifyWait()
+        await session.stopMusicSync()
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        let startsAfterStop = harness.audio.startedCaptures.count
+        spotifyReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying])
+        for _ in 0..<25 { await Task.yield() }
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(harness.audio.startedCaptures.count == startsAfterStop)
+
+        // 2. selectMusicSource(.mic) disarms wait cleanly
+        await armSpotifyWait()
+        await session.selectMusicSource(.mic)
+        #expect(session.settings.musicSrc == .mic)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        let startsAfterMicSwitch = harness.audio.startedCaptures.count
+        spotifyReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying])
+        for _ in 0..<25 { await Task.yield() }
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(harness.audio.startedCaptures.count == startsAfterMicSwitch)
+
+        // 3. setMusicSource(.device) disarms wait cleanly
+        await armSpotifyWait()
+        session.setMusicSource(.device)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        // 4. setMode(.music) keeps wait armed; setMode(.effects) disarms wait so Spotify arrival cannot hijack mode
+        await armSpotifyWait()
+        session.setMode(.music)
+        #expect(session.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        session.setMode(.effects)
+        #expect(session.settings.mode == .effects)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        let startsAfterModeSwitch = harness.audio.startedCaptures.count
+        spotifyReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([spotifyPlaying])
+        for _ in 0..<25 { await Task.yield() }
+        #expect(session.settings.mode == .effects)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(harness.audio.startedCaptures.count == startsAfterModeSwitch)
+
+        // 5. setStaticColor disarms wait cleanly
+        await armSpotifyWait()
+        session.setStaticColor(.blue)
+        #expect(session.settings.mode == .staticColor)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        // 6. sendHardwareEffect disarms wait cleanly
+        await armSpotifyWait()
+        await session.sendHardwareEffect(type: 2, index: 3)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+
+        // 7. startScreenSync disarms wait cleanly
+        await armSpotifyWait()
+        await session.startScreenSync()
+        #expect(session.settings.mode == .screen)
+        #expect(session.isScreenCaptureRunning == true)
+        #expect(session.musicSyncStatus == .stopped)
+        #expect(session.isMusicSyncActive == false)
+        await session.stopScreenSync()
+    }
+
+    @Test("Generation guards cancel stale in-flight auto-attach completions on Stop, target hot-swap, and mode switch without leaking taps or confirming permission")
+    func staleAsyncAutoAttachRaceCancellation() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let appleMusic = AudioTarget.application(bundleIdentifier: "com.apple.Music", displayName: "Apple Music")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+
+        // Race A: User clicks Stop while auto-attach startCapture is still awaiting
+        let harnessA = TestHarness()
+        let readyA = OSAllocatedUnfairLock(initialState: false)
+        harnessA.audio.setStartResultHandler { _, target in
+            target == spotify && readyA.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let sessionA = harnessA.makeSession()
+        sessionA.setMusicSource(.pc)
+        await sessionA.selectAudioTarget(spotify)
+        await sessionA.startMusicSync(userInitiated: true)
+        #expect(sessionA.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        readyA.withLock { $0 = true }
+        harnessA.audio.setHoldStartCapture { _, target in target == spotify }
+        harnessA.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { harnessA.audio.inFlightStartCaptureCount == 1 }
+
+        // User stops while Spotify startCapture is suspended
+        await sessionA.stopMusicSync()
+        #expect(sessionA.musicSyncStatus == .stopped)
+
+        // Release stale Spotify startCapture (returns .attached)
+        let stopsBeforeReleaseA = harnessA.audio.stopCount
+        harnessA.audio.setHoldStartCapture(nil)
+        harnessA.audio.releaseAllHeldStartCaptures()
+        await Self.settle { harnessA.audio.inFlightStartCaptureCount == 0 && harnessA.audio.stopCount > stopsBeforeReleaseA }
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(sessionA.musicSyncStatus == .stopped)
+        #expect(sessionA.isMusicCaptureRunning == false)
+        #expect(sessionA.isMusicSyncActive == false)
+        #expect(sessionA.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(harnessA.audio.activeTarget == nil)
+
+        // Race B: User hot-swaps to offline Apple Music while Spotify auto-attach is awaiting
+        let harnessB = TestHarness()
+        let readyB = OSAllocatedUnfairLock(initialState: false)
+        harnessB.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return readyB.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .waitingForTarget
+        }
+        let sessionB = harnessB.makeSession()
+        sessionB.setMusicSource(.pc)
+        await sessionB.selectAudioTarget(spotify)
+        await sessionB.startMusicSync(userInitiated: true)
+        #expect(sessionB.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        readyB.withLock { $0 = true }
+        harnessB.audio.setHoldStartCapture { _, target in target == spotify }
+        harnessB.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { harnessB.audio.inFlightStartCaptureCount == 1 }
+
+        // User switches target to offline Apple Music (resolves immediately to waitingForTarget)
+        await sessionB.selectAudioTarget(appleMusic)
+        #expect(sessionB.musicSyncStatus == .waitingForTarget(.pc, appleMusic))
+
+        // Release stale Spotify attach -> must NOT clobber Apple Music wait or confirm permission, and must clean up leaked Spotify tap
+        let stopsBeforeReleaseB = harnessB.audio.stopCount
+        harnessB.audio.setHoldStartCapture(nil)
+        harnessB.audio.releaseAllHeldStartCaptures()
+        await Self.settle { harnessB.audio.inFlightStartCaptureCount == 0 && harnessB.audio.stopCount > stopsBeforeReleaseB }
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(sessionB.musicSyncStatus == .waitingForTarget(.pc, appleMusic))
+        #expect(sessionB.isMusicCaptureRunning == false)
+        #expect(sessionB.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(harnessB.audio.activeTarget == nil)
+
+        // Race C: User switches mode to Static Color while Spotify auto-attach is awaiting
+        let harnessC = TestHarness()
+        let readyC = OSAllocatedUnfairLock(initialState: false)
+        harnessC.audio.setStartResultHandler { _, target in
+            target == spotify && readyC.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let sessionC = harnessC.makeSession()
+        sessionC.setMusicSource(.pc)
+        await sessionC.selectAudioTarget(spotify)
+        await sessionC.startMusicSync(userInitiated: true)
+        #expect(sessionC.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        readyC.withLock { $0 = true }
+        harnessC.audio.setHoldStartCapture { _, target in target == spotify }
+        harnessC.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { harnessC.audio.inFlightStartCaptureCount == 1 }
+
+        sessionC.setMode(.staticColor)
+        #expect(sessionC.musicSyncStatus == .stopped)
+
+        let stopsBeforeReleaseC = harnessC.audio.stopCount
+        harnessC.audio.setHoldStartCapture(nil)
+        harnessC.audio.releaseAllHeldStartCaptures()
+        await Self.settle { harnessC.audio.inFlightStartCaptureCount == 0 && harnessC.audio.stopCount > stopsBeforeReleaseC }
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(sessionC.settings.mode == .staticColor)
+        #expect(sessionC.musicSyncStatus == .stopped)
+        #expect(sessionC.isMusicCaptureRunning == false)
+        #expect(sessionC.settings.hasConfirmedSystemAudioPermission == false)
+        #expect(harnessC.audio.activeTarget == nil)
     }
 }

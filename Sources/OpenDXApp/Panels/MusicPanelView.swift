@@ -145,6 +145,8 @@ struct MusicPanelView: View {
         switch session.musicSyncStatus {
         case .listening, .controllerMicActive:
             return .green
+        case .waitingForTarget:
+            return .blue
         case .permissionDenied, .unavailable:
             return .orange
         case .stopped:
@@ -197,7 +199,7 @@ struct MusicPanelView: View {
                     .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
             )
 
-        case .stopped, .listening, .controllerMicActive:
+        case .stopped, .listening, .waitingForTarget, .controllerMicActive:
             EmptyView()
         }
     }

@@ -397,9 +397,13 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         var availableTargets: [AudioTargetApplication] = []
         var listAudioTargetsCallCount: Int = 0
         var targetListChangeHandler: (@Sendable ([AudioTargetApplication]) -> Void)?
+        var targetProcessChangeHandler: (@Sendable (String) -> Void)?
         var startError: (any Error)?
         var startResult: AudioCaptureStartResult = .attached
         var startResultHandler: (@Sendable (AudioInputKind, AudioTarget) -> AudioCaptureStartResult)?
+        var holdStartCapturePredicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?
+        var heldStartContinuations: [CheckedContinuation<Void, Never>] = []
+        var inFlightStartCaptureCount: Int = 0
         var activeSource: AudioInputKind?
         var activeTarget: AudioTarget?
         var activeHandler: (@Sendable (AudioPCMChunk) -> Void)?
@@ -439,6 +443,23 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         state.withLock { $0.stopCount }
     }
 
+    var inFlightStartCaptureCount: Int {
+        state.withLock { $0.inFlightStartCaptureCount }
+    }
+
+    func setHoldStartCapture(_ predicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?) {
+        state.withLock { $0.holdStartCapturePredicate = predicate }
+    }
+
+    func releaseAllHeldStartCaptures() {
+        let conts: [CheckedContinuation<Void, Never>] = state.withLock { s in
+            let all = s.heldStartContinuations
+            s.heldStartContinuations.removeAll()
+            return all
+        }
+        for c in conts { c.resume() }
+    }
+
     func setAuthorizationStatus(_ status: PermissionStatus, for source: AudioInputKind) {
         state.withLock { $0.authStatuses[source] = status }
     }
@@ -457,6 +478,11 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
             return s.targetListChangeHandler
         }
         handler?(targets)
+    }
+
+    func emitTargetProcessChanged(_ bundleIdentifier: String) {
+        let handler = state.withLock { $0.targetProcessChangeHandler }
+        handler?(bundleIdentifier)
     }
 
     func setStartError(_ error: (any Error)?) {
@@ -500,11 +526,27 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         state.withLock { $0.targetListChangeHandler = handler }
     }
 
+    func setTargetProcessChangeHandler(_ handler: @escaping @Sendable (String) -> Void) {
+        state.withLock { $0.targetProcessChangeHandler = handler }
+    }
+
     func startCapture(
         source: AudioInputKind,
         target: AudioTarget,
         handler: @escaping @Sendable (AudioPCMChunk) -> Void
     ) async throws -> AudioCaptureStartResult {
+        let shouldHold: Bool = state.withLock { s in
+            s.inFlightStartCaptureCount += 1
+            return s.holdStartCapturePredicate?(source, target) ?? false
+        }
+        defer {
+            state.withLock { $0.inFlightStartCaptureCount -= 1 }
+        }
+        if shouldHold {
+            await withCheckedContinuation { cont in
+                state.withLock { $0.heldStartContinuations.append(cont) }
+            }
+        }
         let outcome: Result<AudioCaptureStartResult, any Error> = state.withLock { s in
             if let err = s.startError {
                 return .failure(err)
