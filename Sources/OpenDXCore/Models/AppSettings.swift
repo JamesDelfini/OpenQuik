@@ -287,6 +287,75 @@ extension AudioTarget: Codable {
     }
 }
 
+public struct FavoriteAudioTarget: Identifiable, Equatable, Hashable, Sendable {
+    public var id: String { bundleIdentifier }
+    public var bundleIdentifier: String
+    public var displayName: String
+
+    public init(bundleIdentifier: String, displayName: String) {
+        let trimmedBundleID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.bundleIdentifier = trimmedBundleID
+        self.displayName = trimmedName.isEmpty ? trimmedBundleID : trimmedName
+    }
+
+    public var asAudioTarget: AudioTarget {
+        .application(bundleIdentifier: bundleIdentifier, displayName: displayName)
+    }
+
+    public static func deduplicated(_ targets: [FavoriteAudioTarget]) -> [FavoriteAudioTarget] {
+        let selfBundleID = AppBranding.bundleIdentifier.lowercased()
+        var indexByBundleID: [String: Int] = [:]
+        var result: [FavoriteAudioTarget] = []
+        result.reserveCapacity(targets.count)
+
+        for target in targets {
+            let trimmedBundleID = target.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedBundleID.isEmpty,
+                  trimmedBundleID.lowercased() != selfBundleID else {
+                continue
+            }
+            let trimmedName = target.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let resolvedName = trimmedName.isEmpty ? trimmedBundleID : trimmedName
+
+            if let existingIdx = indexByBundleID[trimmedBundleID] {
+                if result[existingIdx].displayName == trimmedBundleID && resolvedName != trimmedBundleID {
+                    result[existingIdx].displayName = resolvedName
+                }
+            } else {
+                indexByBundleID[trimmedBundleID] = result.count
+                result.append(
+                    FavoriteAudioTarget(
+                        bundleIdentifier: trimmedBundleID,
+                        displayName: resolvedName
+                    )
+                )
+            }
+        }
+        return result
+    }
+}
+
+extension FavoriteAudioTarget: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case bundleIdentifier
+        case displayName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawBundleID = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+        let rawName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        self.init(bundleIdentifier: rawBundleID, displayName: rawName)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(bundleIdentifier, forKey: .bundleIdentifier)
+        try c.encode(displayName, forKey: .displayName)
+    }
+}
+
 public enum ScreenSyncStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case edges
     case average
@@ -433,6 +502,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var music: MusicStyle
     public var musicSrc: MusicSource
     public var musicAudioTarget: AudioTarget
+    public var favoriteAudioTargets: [FavoriteAudioTarget]
     public var devMusicIdx: Int
     public var sens: Int
     public var musicColor: LEDColor
@@ -483,6 +553,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         music: MusicStyle = .spectrum,
         musicSrc: MusicSource = .pc,
         musicAudioTarget: AudioTarget = .allSystemAudio,
+        favoriteAudioTargets: [FavoriteAudioTarget] = [],
         devMusicIdx: Int = 0,
         sens: Int = 100,
         musicColor: LEDColor = LEDColor(hex: "#ff2a6d")!,
@@ -528,6 +599,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.music = music
         self.musicSrc = musicSrc
         self.musicAudioTarget = musicAudioTarget
+        self.favoriteAudioTargets = FavoriteAudioTarget.deduplicated(favoriteAudioTargets)
         self.devMusicIdx = devMusicIdx
         self.sens = sens
         self.musicColor = musicColor
@@ -595,6 +667,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.music = try c.decodeIfPresent(MusicStyle.self, forKey: .music) ?? defaults.music
         self.musicSrc = try c.decodeIfPresent(MusicSource.self, forKey: .musicSrc) ?? defaults.musicSrc
         self.musicAudioTarget = try c.decodeIfPresent(AudioTarget.self, forKey: .musicAudioTarget) ?? defaults.musicAudioTarget
+        self.favoriteAudioTargets = FavoriteAudioTarget.deduplicated(
+            try c.decodeIfPresent([FavoriteAudioTarget].self, forKey: .favoriteAudioTargets) ?? defaults.favoriteAudioTargets
+        )
         self.devMusicIdx = try c.decodeIfPresent(Int.self, forKey: .devMusicIdx) ?? defaults.devMusicIdx
         self.sens = try c.decodeIfPresent(Int.self, forKey: .sens) ?? defaults.sens
         self.musicColor = try c.decodeIfPresent(LEDColor.self, forKey: .musicColor) ?? defaults.musicColor

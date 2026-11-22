@@ -109,6 +109,8 @@ extension OpenDXSession {
             }
             scheduleSettingsSave()
         }
+
+        refreshFavoriteAudioTargetDisplayNames(from: normalized)
     }
 
     public var playingAudioTargets: [AudioTargetApplication] {
