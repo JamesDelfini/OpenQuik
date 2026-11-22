@@ -122,6 +122,32 @@ public enum AudioInputKind: String, Equatable, Sendable {
     case microphone
 }
 
+public struct AudioTargetApplication: Identifiable, Equatable, Hashable, Codable, Sendable {
+    public var id: String { bundleIdentifier }
+    public let bundleIdentifier: String
+    public let displayName: String
+    public let isPlayingAudio: Bool
+
+    public init(
+        bundleIdentifier: String,
+        displayName: String,
+        isPlayingAudio: Bool = false
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.displayName = displayName
+        self.isPlayingAudio = isPlayingAudio
+    }
+
+    public var asAudioTarget: AudioTarget {
+        .application(bundleIdentifier: bundleIdentifier, displayName: displayName)
+    }
+}
+
+public enum AudioCaptureStartResult: Equatable, Sendable {
+    case attached
+    case waitingForTarget
+}
+
 public struct AudioPCMChunk: Equatable, Sendable {
     public let samples: [Float]
     public let sampleRate: Double

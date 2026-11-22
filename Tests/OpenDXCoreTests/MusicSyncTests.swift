@@ -1129,4 +1129,308 @@ struct MusicSyncTests {
         #expect(decoded.sens == 120)
         #expect(decoded.musicDimming == .balanced)
     }
+
+    // MARK: - Slice 8: Per-App Audio Target Discovery, Persistence, Scope & Live Hot-Swap
+
+    @Test("musicAudioTarget defaults to All Mac Audio, decodes v1.0.0 settings safely, and round-trips selected application targets")
+    func audioTargetDefaultsBackwardCompatibilityAndPersistence() async throws {
+        // 1. Default setting is All Mac Audio
+        let harness = TestHarness()
+        let session = harness.makeSession()
+        #expect(session.settings.musicAudioTarget == .allSystemAudio)
+        #expect(session.settings.musicAudioTarget.displayName == "All Mac Audio")
+        #expect(session.settings.musicAudioTarget.bundleIdentifier == nil)
+        #expect(session.settings.musicAudioTarget.isAllSystemAudio == true)
+
+        // 2. Legacy v1.0.0 settings JSON without musicAudioTarget decodes cleanly to .allSystemAudio
+        let v100JSON = #"{"mode":"music","musicSrc":"pc","sens":115,"hasConfirmedSystemAudioPermission":true}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(AppSettings.self, from: v100JSON)
+        #expect(decodedLegacy.mode == .music)
+        #expect(decodedLegacy.musicSrc == .pc)
+        #expect(decodedLegacy.sens == 115)
+        #expect(decodedLegacy.musicAudioTarget == .allSystemAudio)
+
+        // 3. Selecting a specific app persists across restarts
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        await session.selectAudioTarget(spotify)
+        #expect(session.settings.musicAudioTarget == spotify)
+        #expect(session.settings.musicAudioTarget.displayName == "Spotify")
+        #expect(session.settings.musicAudioTarget.bundleIdentifier == "com.spotify.client")
+        #expect(session.settings.musicAudioTarget.isAllSystemAudio == false)
+
+        harness.clock.advance(by: 0.35)
+        await Task.yield()
+
+        let reloadedSession = harness.makeSession()
+        #expect(reloadedSession.settings.musicAudioTarget == spotify)
+
+        // 4. Selecting back to All Mac Audio persists cleanly
+        await reloadedSession.selectAudioTarget(.allSystemAudio)
+        reloadedSession.flushPendingSettingsSave()
+
+        let reloadedAll = harness.makeSession()
+        #expect(reloadedAll.settings.musicAudioTarget == .allSystemAudio)
+    }
+
+    @Test("Audio Target discovery excludes OpenDX Remastered, sorts Playing Now ahead of Other Running Apps, tracks live changes, and formats offline targets")
+    func audioTargetDiscoverySortingLiveUpdatesAndOfflineLabel() async throws {
+        let initial = AppSettings(
+            mode: .music,
+            musicSrc: .pc,
+            musicAudioTarget: .application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        )
+        let harness = TestHarness(initialSettingsData: try JSONEncoder().encode(initial))
+        harness.audio.setAvailableTargets([
+            AudioTargetApplication(bundleIdentifier: "com.apple.Safari", displayName: "Safari", isPlayingAudio: false),
+            AudioTargetApplication(bundleIdentifier: AppBranding.bundleIdentifier, displayName: AppBranding.displayName, isPlayingAudio: true),
+            AudioTargetApplication(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome", isPlayingAudio: false),
+            AudioTargetApplication(bundleIdentifier: "com.apple.Music", displayName: "Apple Music", isPlayingAudio: true),
+            AudioTargetApplication(bundleIdentifier: "com.apple.Finder", displayName: "Finder", isPlayingAudio: false),
+            // Duplicate bundleID where second entry reports playing -> should deduplicate and keep playing = true
+            AudioTargetApplication(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome", isPlayingAudio: true)
+        ])
+
+        let session = harness.makeSession()
+        session.refreshAudioTargets()
+
+        // OpenDX Remastered excluded, deduplicated, Playing Now first (alphabetical), Other Running Apps second (alphabetical)
+        #expect(session.availableAudioTargets.map(\.bundleIdentifier) == [
+            "com.apple.Music",
+            "com.google.Chrome",
+            "com.apple.Finder",
+            "com.apple.Safari"
+        ])
+        #expect(session.playingAudioTargets.map(\.displayName) == ["Apple Music", "Google Chrome"])
+        #expect(session.otherRunningAudioTargets.map(\.displayName) == ["Finder", "Safari"])
+
+        // Persisted Spotify target is not running yet -> labeled cleanly as "Spotify (Not running)"
+        #expect(session.isSelectedAudioTargetRunning == false)
+        #expect(session.isSelectedAudioTargetPlaying == false)
+        #expect(session.selectedAudioTargetLabel == "Spotify (Not running)")
+
+        // Adapter emits live change when Spotify launches & starts playing -> list and label update automatically
+        harness.audio.emitTargetListChanged([
+            AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true),
+            AudioTargetApplication(bundleIdentifier: "com.apple.Finder", displayName: "Finder", isPlayingAudio: false)
+        ])
+        for _ in 0..<50 {
+            if session.isSelectedAudioTargetRunning { break }
+            await Task.yield()
+        }
+
+        #expect(session.isSelectedAudioTargetRunning == true)
+        #expect(session.isSelectedAudioTargetPlaying == true)
+        #expect(session.selectedAudioTargetLabel == "Spotify")
+        #expect(session.playingAudioTargets.map(\.bundleIdentifier) == ["com.spotify.client"])
+        #expect(session.otherRunningAudioTargets.map(\.bundleIdentifier) == ["com.apple.Finder"])
+
+        // Selecting All Mac Audio reports running and "All Mac Audio" label
+        await session.selectAudioTarget(.allSystemAudio)
+        #expect(session.isSelectedAudioTargetRunning == true)
+        #expect(session.isSelectedAudioTargetPlaying == false)
+        #expect(session.selectedAudioTargetLabel == "All Mac Audio")
+    }
+
+    @Test("Audio Target applies across pc and pcdevice with distinct status badges and never interferes with mic or device sources")
+    func audioTargetSharedScopeStatusBadgesAndMicDeviceNonInterference() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(6)
+
+        // 1. pc + All Mac Audio -> badge "Listening · All Mac Audio"
+        session.setMusicSource(.pc)
+        await session.startMusicSync()
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: .allSystemAudio))
+        #expect(session.musicSyncStatus == .listening(.pc, .allSystemAudio))
+        #expect(session.musicSyncStatus.badgeText == "Listening · All Mac Audio")
+
+        // 2. pc + Spotify -> starts capture with Spotify target and badge "Listening · Spotify"
+        await session.stopMusicSync()
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync()
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: spotify))
+        #expect(session.musicSyncStatus == .listening(.pc, spotify))
+        #expect(session.musicSyncStatus.badgeText == "Listening · Spotify")
+
+        // 3. pcdevice shares the persisted Spotify Audio Target and renders badge "Streaming · 0x98 (Spotify)"
+        await session.selectMusicSource(.pcdevice)
+        #expect(session.settings.musicAudioTarget == spotify)
+        await session.setControllerMusicEffectIndex(3)
+        harness.transport.clearSent()
+        await session.startMusicSync()
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: spotify))
+        #expect(session.musicSyncStatus == .listening(.pcdevice, spotify))
+        #expect(session.musicSyncStatus.badgeText == "Streaming · 0x98 (Spotify)")
+
+        // Confirm 0x98 loudness packet emits from targeted app PCM
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 3 })
+
+        // pcdevice + All Mac Audio -> badge "Streaming · 0x98 (All Mac Audio)"
+        await session.stopMusicSync()
+        await session.selectAudioTarget(.allSystemAudio)
+        await session.startMusicSync()
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: .allSystemAudio))
+        #expect(session.musicSyncStatus == .listening(.pcdevice, .allSystemAudio))
+        #expect(session.musicSyncStatus.badgeText == "Streaming · 0x98 (All Mac Audio)")
+
+        // 4. Mac mic ignores musicAudioTarget and is never interrupted by selectAudioTarget
+        await session.selectMusicSource(.mic)
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync()
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .microphone, target: .allSystemAudio))
+        #expect(session.musicSyncStatus == .listening(.mic, .allSystemAudio))
+        #expect(session.musicSyncStatus.badgeText == "Listening · Mac mic")
+
+        let capturesBeforeMicTargetEdit = harness.audio.startedCaptures.count
+        let stopsBeforeMicTargetEdit = harness.audio.stopCount
+        await session.selectAudioTarget(chrome)
+        #expect(session.settings.musicAudioTarget == chrome)
+        #expect(harness.audio.startedCaptures.count == capturesBeforeMicTargetEdit)
+        #expect(harness.audio.stopCount == stopsBeforeMicTargetEdit)
+        #expect(session.musicSyncStatus.badgeText == "Listening · Mac mic")
+
+        // 5. Controller built-in mic (device) is never interrupted by selectAudioTarget
+        await session.selectMusicSource(.device)
+        await session.setControllerMusicEffectIndex(4)
+        await session.startMusicSync()
+        #expect(session.musicSyncStatus == .controllerMicActive(effectIndex: 4))
+
+        let framesBeforeDeviceTargetEdit = harness.transport.sentSerialFrames.count
+        let capturesBeforeDeviceTargetEdit = harness.audio.startedCaptures.count
+        await session.selectAudioTarget(spotify)
+        #expect(session.settings.musicAudioTarget == spotify)
+        #expect(harness.transport.sentSerialFrames.count == framesBeforeDeviceTargetEdit)
+        #expect(harness.audio.startedCaptures.count == capturesBeforeDeviceTargetEdit)
+        #expect(session.musicSyncStatus == .controllerMicActive(effectIndex: 4))
+
+        // 6. If adapter reports waitingForTarget (app has no Core Audio process yet), permission is NOT falsely confirmed
+        let waitHarness = TestHarness()
+        waitHarness.audio.setStartResult(.waitingForTarget)
+        let waitSession = waitHarness.makeSession()
+        waitSession.setMusicSource(.pc)
+        await waitSession.selectAudioTarget(spotify)
+        await waitSession.startMusicSync()
+        #expect(waitSession.isMusicCaptureRunning == false)
+        #expect(waitSession.settings.hasConfirmedSystemAudioPermission == false)
+        if case let .unavailable(message) = waitSession.musicSyncStatus {
+            #expect(message.contains("Spotify"))
+        } else {
+            Issue.record("Expected unavailable status when no active audio process exists, got \(waitSession.musicSyncStatus)")
+        }
+    }
+
+    @Test("Changing Audio Target while pc or pcdevice Music Sync is running hot-swaps the active tap live without Stop/Start")
+    func liveAudioTargetHotSwapForPCAndPCDevice() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+        let offlineApp = AudioTarget.application(bundleIdentifier: "com.apple.Music", displayName: "Apple Music")
+
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(6)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+
+        // Start listening on All Mac Audio
+        await session.startMusicSync()
+        #expect(harness.audio.activeTarget == .allSystemAudio)
+        #expect(session.musicSyncStatus == .listening(.pc, .allSystemAudio))
+
+        // Hot-swap to Spotify while running -> stops old tap and starts Spotify tap immediately
+        let stopsBeforeFirstSwap = harness.audio.stopCount
+        await session.selectAudioTarget(spotify)
+        #expect(harness.audio.stopCount == stopsBeforeFirstSwap + 1)
+        #expect(harness.audio.activeTarget == spotify)
+        #expect(harness.audio.startedCaptures.last == FakeAudioCapture.StartCall(source: .systemAudio, target: spotify))
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.musicSyncStatus == .listening(.pc, spotify))
+        #expect(session.musicSyncStatus.badgeText == "Listening · Spotify")
+
+        // New tap's PCM animates LEDs cleanly
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 120.0, amplitude: 0.85))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        // Hot-swap Spotify -> Chrome
+        await session.selectAudioTarget(chrome)
+        #expect(harness.audio.activeTarget == chrome)
+        #expect(session.musicSyncStatus == .listening(.pc, chrome))
+        #expect(session.musicSyncStatus.badgeText == "Listening · Google Chrome")
+
+        // Re-selecting Chrome (already active) is a no-op -> no extra stop/start glitch
+        let startsBeforeNoOp = harness.audio.startedCaptures.count
+        let stopsBeforeNoOp = harness.audio.stopCount
+        await session.selectAudioTarget(chrome)
+        #expect(harness.audio.startedCaptures.count == startsBeforeNoOp)
+        #expect(harness.audio.stopCount == stopsBeforeNoOp)
+
+        // Hot-swap Chrome -> All Mac Audio
+        await session.selectAudioTarget(.allSystemAudio)
+        #expect(harness.audio.activeTarget == .allSystemAudio)
+        #expect(session.musicSyncStatus == .listening(.pc, .allSystemAudio))
+        #expect(session.musicSyncStatus.badgeText == "Listening · All Mac Audio")
+
+        // Hot-swap while in pcdevice mode preserves hardware mode without spamming duplicate RB 0x85 commands
+        await session.selectMusicSource(.pcdevice)
+        await session.selectAudioTarget(spotify)
+        await session.setControllerMusicEffectIndex(6)
+        harness.transport.clearSent()
+        await session.startMusicSync()
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, spotify))
+        let initial0x85Count = harness.transport.sentSerialFrames.filter { $0.count >= 5 && $0[4] == 0x85 }.count
+        #expect(initial0x85Count == 1)
+
+        await session.selectAudioTarget(chrome)
+        #expect(harness.audio.activeTarget == chrome)
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == true)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(session.musicSyncStatus.badgeText == "Streaming · 0x98 (Google Chrome)")
+        // No redundant 0x85 command on target hot-swap
+        let postSwap0x85Count = harness.transport.sentSerialFrames.filter { $0.count >= 5 && $0[4] == 0x85 }.count
+        #expect(postSwap0x85Count == 1)
+
+        // 0x98 loudness frames continue streaming from Chrome tap
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harness.clock.advance(by: 0.05)
+        await session.renderTick()
+        #expect(harness.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 6 })
+
+        // Hot-swapping to an app with no active audio process tears down previous tap cleanly and renders black
+        await session.selectMusicSource(.pc)
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 120.0, amplitude: 0.85))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+
+        harness.audio.setStartResultHandler { _, target in
+            target == offlineApp ? .waitingForTarget : .attached
+        }
+        await session.selectAudioTarget(offlineApp)
+        #expect(session.isMusicCaptureRunning == false)
+        #expect(harness.audio.activeTarget == nil)
+        if case let .unavailable(message) = session.musicSyncStatus {
+            #expect(message.contains("Apple Music"))
+        } else {
+            Issue.record("Expected unavailable status after hot-swap to offline app, got \(session.musicSyncStatus)")
+        }
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.previewColors == Array(repeating: LEDColor.black, count: 6))
+    }
 }

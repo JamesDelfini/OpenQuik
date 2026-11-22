@@ -15,6 +15,7 @@ public final class OpenDXSession {
     public internal(set) var statusMessage: String?
     public internal(set) var isMusicCaptureRunning: Bool = false
     public internal(set) var musicSyncStatus: MusicSyncStatus = .stopped
+    public internal(set) var availableAudioTargets: [AudioTargetApplication] = []
     public internal(set) var isScreenCaptureRunning: Bool = false
     public internal(set) var hardwareState = HardwareModeState()
     public internal(set) var isReadingDeviceInfo: Bool = false
@@ -27,6 +28,8 @@ public final class OpenDXSession {
     public internal(set) var musicDimmingTelemetry: MusicDimmingTelemetry = .empty
 
     internal var lastMusicTelemetryUpdateTime: TimeInterval = -1
+    internal var musicCaptureGeneration: UInt64 = 0
+    internal var desiredMusicCaptureGeneration: UInt64?
 
     internal let environment: PlatformEnvironment
     internal let screenSyncState = ScreenSyncState()
@@ -120,6 +123,7 @@ public final class OpenDXSession {
             }
         }
 
+        configureAudioTargets()
         configureScreenSync()
         configureLifecycle()
     }

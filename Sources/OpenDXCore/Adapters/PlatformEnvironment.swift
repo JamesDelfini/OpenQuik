@@ -18,10 +18,13 @@ public protocol ControllerTransportAdapter: Sendable {
 public protocol AudioCaptureAdapter: Sendable {
     func authorizationStatus(for source: AudioInputKind) -> PermissionStatus
     func requestAuthorization(for source: AudioInputKind) async -> Bool
+    func listAudioTargets() -> [AudioTargetApplication]
+    func setTargetListChangeHandler(_ handler: @escaping @Sendable ([AudioTargetApplication]) -> Void)
     func startCapture(
         source: AudioInputKind,
+        target: AudioTarget,
         handler: @escaping @Sendable (AudioPCMChunk) -> Void
-    ) async throws
+    ) async throws -> AudioCaptureStartResult
     func stopCapture() async
 }
 
