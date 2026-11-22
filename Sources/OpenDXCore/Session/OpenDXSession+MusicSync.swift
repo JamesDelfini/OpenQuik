@@ -199,6 +199,8 @@ extension OpenDXSession {
             }
             scheduleSettingsSave()
         }
+
+        refreshFavoriteAudioTargetDisplayNames(from: normalized)
     }
 
     internal func reconcileWaitingAudioTargetIfNeeded() async {
