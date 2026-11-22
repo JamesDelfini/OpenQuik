@@ -7,7 +7,6 @@ struct AudioTargetPopoverView: View {
     let onSelect: (AudioTarget) -> Void
 
     @State private var searchText: String = ""
-    @State private var hoveredRowID: String?
     @FocusState private var isSearchFocused: Bool
 
     private var trimmedSearch: String {
@@ -24,60 +23,71 @@ struct AudioTargetPopoverView: View {
             Divider().overlay(Color.white.opacity(0.08))
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    allMacAudioRow
+                LazyVStack(alignment: .leading, spacing: 4) {
+                    AllMacAudioTargetRow(
+                        isSelected: session.settings.musicAudioTarget.isAllSystemAudio,
+                        onSelect: { onSelect(.allSystemAudio) }
+                    )
+                    .padding(.bottom, 4)
 
                     if !sections.favorites.isEmpty {
                         favoritesSectionHeader
-                        VStack(spacing: 4) {
-                            ForEach(sections.favorites) { app in
-                                applicationRow(
-                                    app,
-                                    isFavorite: true,
-                                    showBundleIDSubtitle: isSearching || !app.isRunning
-                                )
-                            }
+                        ForEach(sections.favorites) { app in
+                            AudioTargetApplicationRow(
+                                app: app,
+                                isSelected: session.settings.musicAudioTarget.matches(bundleIdentifier: app.bundleIdentifier),
+                                isFavorite: true,
+                                showBundleIDSubtitle: isSearching || !app.isRunning,
+                                onSelect: { onSelect(app.asAudioTarget) },
+                                onToggleFavorite: { session.toggleFavoriteAudioTarget(app) }
+                            )
                         }
                     }
 
                     if let offline = sections.offlineSelected {
                         sectionHeader("Selected")
-                        applicationRow(
-                            offline,
+                        AudioTargetApplicationRow(
+                            app: offline,
+                            isSelected: session.settings.musicAudioTarget.matches(bundleIdentifier: offline.bundleIdentifier),
                             isFavorite: false,
-                            showBundleIDSubtitle: true
+                            showBundleIDSubtitle: true,
+                            onSelect: { onSelect(offline.asAudioTarget) },
+                            onToggleFavorite: { session.toggleFavoriteAudioTarget(offline) }
                         )
                     }
 
                     if !sections.playingNow.isEmpty {
                         sectionHeader("Playing Now")
-                        VStack(spacing: 4) {
-                            ForEach(sections.playingNow) { app in
-                                applicationRow(
-                                    app,
-                                    isFavorite: false,
-                                    showBundleIDSubtitle: isSearching
-                                )
-                            }
+                        ForEach(sections.playingNow) { app in
+                            AudioTargetApplicationRow(
+                                app: app,
+                                isSelected: session.settings.musicAudioTarget.matches(bundleIdentifier: app.bundleIdentifier),
+                                isFavorite: false,
+                                showBundleIDSubtitle: isSearching,
+                                onSelect: { onSelect(app.asAudioTarget) },
+                                onToggleFavorite: { session.toggleFavoriteAudioTarget(app) }
+                            )
                         }
                     }
 
                     if !sections.otherRunning.isEmpty {
                         sectionHeader("Other Running Apps")
-                        VStack(spacing: 4) {
-                            ForEach(sections.otherRunning) { app in
-                                applicationRow(
-                                    app,
-                                    isFavorite: false,
-                                    showBundleIDSubtitle: isSearching
-                                )
-                            }
+                        ForEach(sections.otherRunning) { app in
+                            AudioTargetApplicationRow(
+                                app: app,
+                                isSelected: session.settings.musicAudioTarget.matches(bundleIdentifier: app.bundleIdentifier),
+                                isFavorite: false,
+                                showBundleIDSubtitle: isSearching,
+                                onSelect: { onSelect(app.asAudioTarget) },
+                                onToggleFavorite: { session.toggleFavoriteAudioTarget(app) }
+                            )
                         }
                     }
 
                     if !sections.hasMatchingApplications {
                         if isSearching {
                             emptySearchState
+                                .padding(.top, 4)
                         } else {
                             Text("No other running desktop apps detected.")
                                 .font(.caption)
@@ -157,14 +167,80 @@ struct AudioTargetPopoverView: View {
         .padding(.bottom, 10)
     }
 
-    // MARK: - Rows
+    // MARK: - Section Headers & Empty State
 
-    private var allMacAudioRow: some View {
-        let rowID = "__all_system_audio__"
-        let isSelected = session.settings.musicAudioTarget.isAllSystemAudio
-        return Button {
-            onSelect(.allSystemAudio)
-        } label: {
+    private var favoritesSectionHeader: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "star.fill")
+                .font(.system(size: 9))
+                .foregroundStyle(.yellow)
+            Text("FAVORITES")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.top, 6)
+        .padding(.bottom, 2)
+    }
+
+    private func sectionHeader(_ title: String) -> some View {
+        Text(title.uppercased())
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 2)
+    }
+
+    private var emptySearchState: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+
+            Text("No apps match “\(trimmedSearch)”")
+                .font(.subheadline.weight(.medium))
+                .foregroundStyle(.white.opacity(0.9))
+                .multilineTextAlignment(.center)
+
+            Text("Try another app name or bundle ID, or choose All Mac Audio above.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+
+            Button("Clear Search") {
+                searchText = ""
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 16)
+        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+// MARK: - Isolated Row Subviews (Per-Row Hover State)
+
+private func audioTargetRowBackground(isSelected: Bool, isHovered: Bool) -> Color {
+    if isSelected {
+        return Color.accentColor.opacity(0.22)
+    }
+    if isHovered {
+        return Color.white.opacity(0.08)
+    }
+    return Color.clear
+}
+
+private struct AllMacAudioTargetRow: View {
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: onSelect) {
             HStack(spacing: 10) {
                 Image(systemName: "speaker.wave.2.fill")
                     .font(.subheadline)
@@ -190,28 +266,32 @@ struct AudioTargetPopoverView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
-            .background(rowBackground(id: rowID, isSelected: isSelected), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(
+                audioTargetRowBackground(isSelected: isSelected, isHovered: isHovered),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .onHover { isHovering in
-            hoveredRowID = isHovering ? rowID : (hoveredRowID == rowID ? nil : hoveredRowID)
-        }
+        .onHover { isHovered = $0 }
     }
+}
 
-    private func applicationRow(
-        _ app: AudioTargetApplication,
-        isFavorite: Bool,
-        showBundleIDSubtitle: Bool
-    ) -> some View {
-        let rowID = app.bundleIdentifier
-        let isSelected = session.settings.musicAudioTarget.matches(bundleIdentifier: app.bundleIdentifier)
+private struct AudioTargetApplicationRow: View {
+    let app: AudioTargetApplication
+    let isSelected: Bool
+    let isFavorite: Bool
+    let showBundleIDSubtitle: Bool
+    let onSelect: () -> Void
+    let onToggleFavorite: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
         let shouldShowSubtitle = showBundleIDSubtitle && app.bundleIdentifier != app.displayName
 
-        return HStack(spacing: 4) {
-            Button {
-                onSelect(app.asAudioTarget)
-            } label: {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
                 HStack(spacing: 10) {
                     AudioTargetAppIconView(
                         bundleIdentifier: app.bundleIdentifier,
@@ -256,9 +336,7 @@ struct AudioTargetPopoverView: View {
             }
             .buttonStyle(.plain)
 
-            Button {
-                session.toggleFavoriteAudioTarget(app)
-            } label: {
+            Button(action: onToggleFavorite) {
                 Image(systemName: isFavorite ? "star.fill" : "star")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isFavorite ? Color.yellow : Color.secondary.opacity(0.75))
@@ -271,35 +349,10 @@ struct AudioTargetPopoverView: View {
             .padding(.trailing, 4)
         }
         .background(
-            rowBackground(id: rowID, isSelected: isSelected),
+            audioTargetRowBackground(isSelected: isSelected, isHovered: isHovered),
             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
         )
-        .onHover { isHovering in
-            hoveredRowID = isHovering ? rowID : (hoveredRowID == rowID ? nil : hoveredRowID)
-        }
-    }
-
-    // MARK: - Section Headers, Badges & Empty State
-
-    private var favoritesSectionHeader: some View {
-        HStack(spacing: 4) {
-            Image(systemName: "star.fill")
-                .font(.system(size: 9))
-                .foregroundStyle(.yellow)
-            Text("FAVORITES")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-        }
-        .padding(.horizontal, 8)
-        .padding(.top, 2)
-    }
-
-    private func sectionHeader(_ title: String) -> some View {
-        Text(title.uppercased())
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 8)
-            .padding(.top, 2)
+        .onHover { isHovered = $0 }
     }
 
     private var playingBadge: some View {
@@ -329,43 +382,49 @@ struct AudioTargetPopoverView: View {
         .padding(.vertical, 2)
         .background(Color.orange.opacity(0.14), in: Capsule())
     }
+}
 
-    private var emptySearchState: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.title3)
-                .foregroundStyle(.secondary)
+// MARK: - Bounded Application Icon Cache & View
 
-            Text("No apps match “\(trimmedSearch)”")
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.white.opacity(0.9))
-                .multilineTextAlignment(.center)
+@MainActor
+private enum AudioTargetAppIconCache {
+    private static let maxEntries = 128
+    private static var entries: [String: NSImage?] = [:]
 
-            Text("Try another app name or bundle ID, or choose All Mac Audio above.")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-
-            Button("Clear Search") {
-                searchText = ""
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 16)
-        .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    static func cachedEntry(for bundleIdentifier: String) -> NSImage?? {
+        entries[bundleIdentifier]
     }
 
-    private func rowBackground(id: String, isSelected: Bool) -> Color {
-        if isSelected {
-            return Color.accentColor.opacity(0.22)
+    static func cachedImage(for bundleIdentifier: String) -> NSImage? {
+        entries[bundleIdentifier] ?? nil
+    }
+
+    private static func store(_ image: NSImage?, for bundleIdentifier: String) {
+        if entries.count >= maxEntries, entries[bundleIdentifier] == nil {
+            entries.removeAll(keepingCapacity: true)
         }
-        if hoveredRowID == id {
-            return Color.white.opacity(0.08)
+        entries[bundleIdentifier] = image
+    }
+
+    static func resolveIcon(for bundleIdentifier: String, isRunning: Bool) async -> NSImage? {
+        if let cached = entries[bundleIdentifier],
+           cached != nil || !isRunning {
+            return cached
         }
-        return Color.clear
+
+        if isRunning,
+           let runningIcon = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.icon {
+            store(runningIcon, for: bundleIdentifier)
+            return runningIcon
+        }
+
+        let appURL: URL? = await Task.detached(priority: .utility) {
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
+        }.value
+
+        let resolved: NSImage? = appURL.map { NSWorkspace.shared.icon(forFile: $0.path) }
+        store(resolved, for: bundleIdentifier)
+        return resolved
     }
 }
 
@@ -374,6 +433,12 @@ private struct AudioTargetAppIconView: View {
     let isRunning: Bool
 
     @State private var icon: NSImage?
+
+    init(bundleIdentifier: String, isRunning: Bool) {
+        self.bundleIdentifier = bundleIdentifier
+        self.isRunning = isRunning
+        self._icon = State(initialValue: AudioTargetAppIconCache.cachedImage(for: bundleIdentifier))
+    }
 
     var body: some View {
         Group {
@@ -395,13 +460,19 @@ private struct AudioTargetAppIconView: View {
             }
         }
         .task(id: "\(bundleIdentifier)#\(isRunning)") {
-            if let runningIcon = NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.icon {
-                icon = runningIcon
-            } else if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) {
-                icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            } else {
-                icon = nil
+            if let cached = AudioTargetAppIconCache.cachedEntry(for: bundleIdentifier),
+               cached != nil || !isRunning {
+                if icon !== cached {
+                    icon = cached
+                }
+                return
             }
+            let resolved = await AudioTargetAppIconCache.resolveIcon(
+                for: bundleIdentifier,
+                isRunning: isRunning
+            )
+            guard !Task.isCancelled else { return }
+            icon = resolved
         }
     }
 }

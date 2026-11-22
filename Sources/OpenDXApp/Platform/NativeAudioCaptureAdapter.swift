@@ -31,6 +31,13 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         let isRunningOutput: Bool
     }
 
+    private struct ObservingResources {
+        let workspaceObservers: [NSObjectProtocol]
+        let processListBlock: AudioObjectPropertyListenerBlock?
+        let outputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock]
+    }
+
+    private let stateQueueKey = DispatchSpecificKey<UInt8>()
     private let stateQueue = DispatchQueue(
         label: "\(AppBranding.bundleIdentifier).audio.state",
         qos: .userInitiated
@@ -56,22 +63,23 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
     private var pendingTargetRefreshWorkItem: DispatchWorkItem?
     private var pendingTargetProcessChangeWorkItem: DispatchWorkItem?
 
+    init() {
+        stateQueue.setSpecific(key: stateQueueKey, value: 1)
+    }
+
     deinit {
-        let cleanup: (
-            workspaceObservers: [NSObjectProtocol],
-            processListBlock: AudioObjectPropertyListenerBlock?,
-            outputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock]
-        ) = stateQueue.sync {
-            let observers = takeObservingResourcesLocked()
+        let cleanup: ObservingResources
+        if DispatchQueue.getSpecific(key: stateQueueKey) != nil {
+            cleanup = takeObservingResourcesLocked()
             tearDownActiveCaptureLocked()
-            return observers
+        } else {
+            cleanup = stateQueue.sync {
+                let resources = takeObservingResourcesLocked()
+                tearDownActiveCaptureLocked()
+                return resources
+            }
         }
-        Self.removeObservingResources(
-            workspaceObservers: cleanup.workspaceObservers,
-            processListBlock: cleanup.processListBlock,
-            outputListeners: cleanup.outputListeners,
-            listenerQueue: listenerQueue
-        )
+        Self.removeObservingResources(cleanup, listenerQueue: listenerQueue)
     }
 
     func authorizationStatus(for source: AudioInputKind) -> PermissionStatus {
@@ -128,20 +136,24 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         handler: @escaping @Sendable (AudioPCMChunk) -> Void
     ) async throws -> AudioCaptureStartResult {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AudioCaptureStartResult, Error>) in
-            stateQueue.async { [self] in
-                tearDownActiveCaptureLocked()
+            stateQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.tearDownActiveCaptureLocked()
                 do {
                     let result: AudioCaptureStartResult
                     switch source {
                     case .systemAudio:
-                        result = try startCoreAudioProcessTapLocked(target: target, handler: handler)
+                        result = try self.startCoreAudioProcessTapLocked(target: target, handler: handler)
                     case .microphone:
-                        try startMicrophoneEngineLocked(handler: handler)
+                        try self.startMicrophoneEngineLocked(handler: handler)
                         result = .attached
                     }
                     continuation.resume(returning: result)
                 } catch {
-                    tearDownActiveCaptureLocked()
+                    self.tearDownActiveCaptureLocked()
                     continuation.resume(throwing: error)
                 }
             }
@@ -150,14 +162,23 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
 
     func stopCapture() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            stateQueue.async { [self] in
-                tearDownActiveCaptureLocked()
+            stateQueue.async { [weak self] in
+                self?.tearDownActiveCaptureLocked()
                 continuation.resume()
             }
         }
     }
 
     // MARK: - Live Target & Core Audio Process Observation
+
+    private func handleTargetTopologyChanged() {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.syncPerProcessOutputListenersLocked()
+            self.evaluateActiveTapProcessesLocked()
+            self.scheduleTargetListRefreshLocked()
+        }
+    }
 
     private func startObservingTargetsLocked() {
         guard !isObservingTargets else { return }
@@ -169,13 +190,7 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
             mElement: kAudioObjectPropertyElementMain
         )
         let listBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self else { return }
-            self.stateQueue.async { [weak self] in
-                guard let self else { return }
-                self.syncPerProcessOutputListenersLocked()
-                self.evaluateActiveTapProcessesLocked()
-                self.scheduleTargetListRefreshLocked()
-            }
+            self?.handleTargetTopologyChanged()
         }
         let status = AudioObjectAddPropertyListenerBlock(
             AudioObjectID(kAudioObjectSystemObject),
@@ -190,33 +205,15 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         syncPerProcessOutputListenersLocked()
 
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        let launchObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didLaunchApplicationNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.stateQueue.async { [weak self] in
-                guard let self else { return }
-                self.syncPerProcessOutputListenersLocked()
-                self.evaluateActiveTapProcessesLocked()
-                self.scheduleTargetListRefreshLocked()
+        let workspaceNotifications: [NSNotification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification
+        ]
+        workspaceObservers = workspaceNotifications.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.handleTargetTopologyChanged()
             }
         }
-        let terminateObserver = workspaceCenter.addObserver(
-            forName: NSWorkspace.didTerminateApplicationNotification,
-            object: nil,
-            queue: nil
-        ) { [weak self] _ in
-            guard let self else { return }
-            self.stateQueue.async { [weak self] in
-                guard let self else { return }
-                self.syncPerProcessOutputListenersLocked()
-                self.evaluateActiveTapProcessesLocked()
-                self.scheduleTargetListRefreshLocked()
-            }
-        }
-        workspaceObservers = [launchObserver, terminateObserver]
     }
 
     private func evaluateActiveTapProcessesLocked() {
@@ -265,11 +262,7 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         stateQueue.asyncAfter(deadline: .now() + .milliseconds(120), execute: workItem)
     }
 
-    private func takeObservingResourcesLocked() -> (
-        workspaceObservers: [NSObjectProtocol],
-        processListBlock: AudioObjectPropertyListenerBlock?,
-        outputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock]
-    ) {
+    private func takeObservingResourcesLocked() -> ObservingResources {
         pendingTargetRefreshWorkItem?.cancel()
         pendingTargetRefreshWorkItem = nil
         pendingTargetProcessChangeWorkItem?.cancel()
@@ -287,21 +280,23 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         perProcessOutputListeners.removeAll()
 
         isObservingTargets = false
-        return (capturedObservers, capturedProcessListBlock, capturedOutputListeners)
+        return ObservingResources(
+            workspaceObservers: capturedObservers,
+            processListBlock: capturedProcessListBlock,
+            outputListeners: capturedOutputListeners
+        )
     }
 
     private static func removeObservingResources(
-        workspaceObservers: [NSObjectProtocol],
-        processListBlock: AudioObjectPropertyListenerBlock?,
-        outputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock],
+        _ resources: ObservingResources,
         listenerQueue: DispatchQueue
     ) {
         let workspaceCenter = NSWorkspace.shared.notificationCenter
-        for observer in workspaceObservers {
+        for observer in resources.workspaceObservers {
             workspaceCenter.removeObserver(observer)
         }
 
-        if let listBlock = processListBlock {
+        if let listBlock = resources.processListBlock {
             var processListAddress = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
                 mScope: kAudioObjectPropertyScopeGlobal,
@@ -320,7 +315,7 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain
         )
-        for (objectID, block) in outputListeners {
+        for (objectID, block) in resources.outputListeners {
             _ = AudioObjectRemovePropertyListenerBlock(
                 objectID,
                 &outputAddress,
@@ -345,8 +340,7 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
 
         for objectID in currentIDs where perProcessOutputListeners[objectID] == nil {
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                guard let self else { return }
-                self.stateQueue.async { [weak self] in
+                self?.stateQueue.async { [weak self] in
                     self?.scheduleTargetListRefreshLocked()
                 }
             }
@@ -514,16 +508,7 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
             )
         }
 
-        return targets.sorted { lhs, rhs in
-            if lhs.isPlayingAudio != rhs.isPlayingAudio {
-                return lhs.isPlayingAudio && !rhs.isPlayingAudio
-            }
-            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
-            if nameOrder != .orderedSame {
-                return nameOrder == .orderedAscending
-            }
-            return lhs.bundleIdentifier.localizedCaseInsensitiveCompare(rhs.bundleIdentifier) == .orderedAscending
-        }
+        return AudioTargetApplication.sortedForDisplay(targets)
     }
 
     private static func matchedCoreAudioProcessObjectIDs(forBundleIdentifier targetBundleID: String) -> [AudioObjectID] {
@@ -652,40 +637,69 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
 
     // MARK: - Core Audio Process Tap (macOS 14.2+)
 
+    private static let maxProcessTapCreationAttempts = 3
+
+    private func createProcessTapLocked(
+        for target: AudioTarget
+    ) throws -> (description: CATapDescription, tapID: AudioObjectID, tappedProcessIDs: Set<AudioObjectID>)? {
+        switch target {
+        case .allSystemAudio:
+            let excludedProcesses = currentProcessExcludedAudioObjects()
+            let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
+            tapDescription.name = "\(AppBranding.displayName) System Audio Tap"
+            tapDescription.isPrivate = true
+            tapDescription.muteBehavior = .unmuted
+
+            var tapID = AudioObjectID(kAudioObjectUnknown)
+            let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
+            guard tapStatus == noErr, tapID != AudioObjectID(kAudioObjectUnknown) else {
+                throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
+            }
+            return (tapDescription, tapID, [])
+
+        case let .application(bundleIdentifier, displayName):
+            var lastStatus: OSStatus = noErr
+            for attempt in 0..<Self.maxProcessTapCreationAttempts {
+                let matchedProcessIDs = Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier)
+                guard !matchedProcessIDs.isEmpty else {
+                    return nil
+                }
+                let tapDescription = CATapDescription(stereoMixdownOfProcesses: matchedProcessIDs)
+                tapDescription.name = "\(AppBranding.displayName) Audio Tap (\(displayName))"
+                tapDescription.isPrivate = true
+                tapDescription.muteBehavior = .unmuted
+
+                var tapID = AudioObjectID(kAudioObjectUnknown)
+                let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
+                if tapStatus == noErr && tapID != AudioObjectID(kAudioObjectUnknown) {
+                    return (tapDescription, tapID, Set(matchedProcessIDs))
+                }
+
+                lastStatus = tapStatus
+                guard tapStatus == kAudioHardwareBadObjectError else {
+                    throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
+                }
+
+                // Multi-process helper exit mid-creation: retry with fresh IDs; only wait if no processes remain.
+                if attempt + 1 == Self.maxProcessTapCreationAttempts,
+                   Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier).isEmpty {
+                    return nil
+                }
+            }
+            throw Self.classifyProcessTapError(lastStatus, stage: "creating Core Audio process tap")
+        }
+    }
+
     private func startCoreAudioProcessTapLocked(
         target: AudioTarget,
         handler: @escaping @Sendable (AudioPCMChunk) -> Void
     ) throws -> AudioCaptureStartResult {
-        let tapDescription: CATapDescription
-        let tappedProcessIDs: Set<AudioObjectID>
-        switch target {
-        case .allSystemAudio:
-            let excludedProcesses = currentProcessExcludedAudioObjects()
-            tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
-            tapDescription.name = "\(AppBranding.displayName) System Audio Tap"
-            tappedProcessIDs = []
-        case let .application(bundleIdentifier, displayName):
-            let matchedProcessIDs = Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier)
-            guard !matchedProcessIDs.isEmpty else {
-                return .waitingForTarget
-            }
-            tapDescription = CATapDescription(stereoMixdownOfProcesses: matchedProcessIDs)
-            tapDescription.name = "\(AppBranding.displayName) Audio Tap (\(displayName))"
-            tappedProcessIDs = Set(matchedProcessIDs)
+        guard let createdTap = try createProcessTapLocked(for: target) else {
+            return .waitingForTarget
         }
-        tapDescription.isPrivate = true
-        tapDescription.muteBehavior = .unmuted
-
-        var tapID = AudioObjectID(kAudioObjectUnknown)
-        let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
-        guard tapStatus == noErr, tapID != AudioObjectID(kAudioObjectUnknown) else {
-            if case let .application(bundleIdentifier, _) = target,
-               tapStatus == kAudioHardwareBadObjectError,
-               Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier).isEmpty {
-                return .waitingForTarget
-            }
-            throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
-        }
+        let tapDescription = createdTap.description
+        let tapID = createdTap.tapID
+        let tappedProcessIDs = createdTap.tappedProcessIDs
 
         var tapState = ActiveProcessTap(
             target: target,

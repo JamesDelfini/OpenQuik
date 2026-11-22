@@ -43,6 +43,12 @@ struct MenuBarQuickControlsTests {
         #expect(MusicSource.device.isAppRendered == false)
         #expect(MusicSource.pcdevice.isAppRendered == false)
 
+        // Only Mac system-audio sources (.pc and .pcdevice) use system audio targeting
+        #expect(MusicSource.pc.usesSystemAudio == true)
+        #expect(MusicSource.pcdevice.usesSystemAudio == true)
+        #expect(MusicSource.mic.usesSystemAudio == false)
+        #expect(MusicSource.device.usesSystemAudio == false)
+
         // All 5 Visualization Styles and all 5 selectable Dimming & Dynamics presets match spec labels
         #expect(MusicStyle.allCases.map(\.displayName) == [
             "Spectrum", "Bass pulse", "VU meter", "Beat flash", "Energy flow"

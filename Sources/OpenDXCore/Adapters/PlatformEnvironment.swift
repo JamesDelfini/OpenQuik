@@ -29,10 +29,6 @@ public protocol AudioCaptureAdapter: Sendable {
     func stopCapture() async
 }
 
-public extension AudioCaptureAdapter {
-    func setTargetProcessChangeHandler(_ handler: @escaping @Sendable (String) -> Void) {}
-}
-
 public protocol ScreenCaptureAdapter: Sendable {
     func preflightPermission() -> Bool
     func listDisplays() async throws -> [DisplayDescriptor]

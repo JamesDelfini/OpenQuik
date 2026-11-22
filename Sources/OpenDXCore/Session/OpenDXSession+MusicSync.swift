@@ -85,6 +85,12 @@ public struct MusicCompatibilityHint: Equatable, Sendable {
     }
 }
 
+internal enum MusicCaptureAttachMode {
+    case explicitStart
+    case attachFromWait
+    case liveHotSwap
+}
+
 extension OpenDXSession {
     internal func configureAudioTargets() {
         environment.audioCapture.setTargetListChangeHandler { [weak self] targets in
@@ -119,7 +125,7 @@ extension OpenDXSession {
         case .waitingForTarget:
             await reconcileWaitingAudioTargetIfNeeded()
         case let .listening(source, target):
-            guard source == .pc || source == .pcdevice,
+            guard source.usesSystemAudio,
                   let bundleID = target.bundleIdentifier,
                   !availableAudioTargets.contains(where: { $0.bundleIdentifier == bundleID }) else {
                 return
@@ -134,13 +140,13 @@ extension OpenDXSession {
         guard !isSystemAsleep, !isTerminating else { return }
         switch musicSyncStatus {
         case let .listening(source, target):
-            guard source == .pc || source == .pcdevice,
+            guard source.usesSystemAudio,
                   target.bundleIdentifier == bundleIdentifier else {
                 return
             }
             await reattachOrWaitForActiveTarget(bundleIdentifier: bundleIdentifier)
         case let .waitingForTarget(source, target):
-            guard source == .pc || source == .pcdevice,
+            guard source.usesSystemAudio,
                   target.bundleIdentifier == bundleIdentifier else {
                 return
             }
@@ -153,29 +159,21 @@ extension OpenDXSession {
     internal func reattachOrWaitForActiveTarget(bundleIdentifier: String) async {
         guard !isSystemAsleep, !isTerminating else { return }
         guard case let .listening(activeSource, activeTarget) = musicSyncStatus,
-              activeSource == .pc || activeSource == .pcdevice,
+              activeSource.usesSystemAudio,
               settings.musicSrc == activeSource,
               activeTarget.bundleIdentifier == bundleIdentifier,
               settings.musicAudioTarget.bundleIdentifier == bundleIdentifier else {
             return
         }
 
-        musicCaptureGeneration &+= 1
-        let generation = musicCaptureGeneration
-        desiredMusicCaptureGeneration = generation
-        activeAudioTargetReconcileGeneration = nil
-        pendingAudioTargetReconcile = false
-
-        await environment.audioCapture.stopCapture()
-        guard musicCaptureGeneration == generation else { return }
-        isMusicCaptureRunning = false
+        guard let generation = await beginNewMusicCaptureGeneration() else { return }
 
         await startAudioCaptureMusicSync(
             source: activeSource,
             inputKind: .systemAudio,
             userInitiated: false,
             generation: generation,
-            isHotSwap: true
+            attachMode: .liveHotSwap
         )
     }
 
@@ -203,16 +201,21 @@ extension OpenDXSession {
         refreshFavoriteAudioTargetDisplayNames(from: normalized)
     }
 
-    internal func reconcileWaitingAudioTargetIfNeeded() async {
-        guard !isSystemAsleep, !isTerminating else { return }
-        guard case let .waitingForTarget(source, target) = musicSyncStatus,
-              source == .pc || source == .pcdevice,
+    private func activeWaitingSourceForReconcile() -> MusicSource? {
+        guard !isSystemAsleep, !isTerminating,
+              case let .waitingForTarget(source, target) = musicSyncStatus,
+              source.usesSystemAudio,
               settings.musicSrc == source,
               let bundleID = target.bundleIdentifier,
               settings.musicAudioTarget.bundleIdentifier == bundleID,
               availableAudioTargets.contains(where: { $0.bundleIdentifier == bundleID }) else {
-            return
+            return nil
         }
+        return source
+    }
+
+    internal func reconcileWaitingAudioTargetIfNeeded() async {
+        guard activeWaitingSourceForReconcile() != nil else { return }
 
         if let inFlightGeneration = activeAudioTargetReconcileGeneration,
            inFlightGeneration == musicCaptureGeneration {
@@ -222,15 +225,7 @@ extension OpenDXSession {
 
         while true {
             pendingAudioTargetReconcile = false
-            guard !isSystemAsleep, !isTerminating,
-                  case let .waitingForTarget(activeSource, activeTarget) = musicSyncStatus,
-                  activeSource == .pc || activeSource == .pcdevice,
-                  settings.musicSrc == activeSource,
-                  let activeBundleID = activeTarget.bundleIdentifier,
-                  settings.musicAudioTarget.bundleIdentifier == activeBundleID,
-                  availableAudioTargets.contains(where: { $0.bundleIdentifier == activeBundleID }) else {
-                return
-            }
+            guard let activeSource = activeWaitingSourceForReconcile() else { return }
 
             musicCaptureGeneration &+= 1
             let generation = musicCaptureGeneration
@@ -243,7 +238,7 @@ extension OpenDXSession {
                 inputKind: .systemAudio,
                 userInitiated: useUserInitiated,
                 generation: generation,
-                isHotSwap: true
+                attachMode: .attachFromWait
             )
 
             if activeAudioTargetReconcileGeneration == generation {
@@ -324,16 +319,7 @@ extension OpenDXSession {
             }
         }
 
-        return byBundleID.values.sorted { lhs, rhs in
-            if lhs.isPlayingAudio != rhs.isPlayingAudio {
-                return lhs.isPlayingAudio && !rhs.isPlayingAudio
-            }
-            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
-            if nameOrder != .orderedSame {
-                return nameOrder == .orderedAscending
-            }
-            return lhs.bundleIdentifier.localizedCaseInsensitiveCompare(rhs.bundleIdentifier) == .orderedAscending
-        }
+        return AudioTargetApplication.sortedForDisplay(byBundleID.values)
     }
 
     public var isMusicSyncActive: Bool {
@@ -389,8 +375,20 @@ extension OpenDXSession {
         scheduleSettingsSave()
     }
 
-    internal func disarmWaitingMusicSyncIfNeeded() {
-        guard musicSyncStatus.isWaitingForTarget else { return }
+    private func beginNewMusicCaptureGeneration(desiresCapture: Bool = true) async -> UInt64? {
+        musicCaptureGeneration &+= 1
+        let generation = musicCaptureGeneration
+        desiredMusicCaptureGeneration = desiresCapture ? generation : nil
+        activeAudioTargetReconcileGeneration = nil
+        pendingAudioTargetReconcile = false
+
+        await environment.audioCapture.stopCapture()
+        guard musicCaptureGeneration == generation else { return nil }
+        isMusicCaptureRunning = false
+        return generation
+    }
+
+    private func resetMusicCaptureStateToStopped() {
         musicCaptureGeneration &+= 1
         desiredMusicCaptureGeneration = nil
         armedMusicWaitUserInitiated = false
@@ -399,6 +397,11 @@ extension OpenDXSession {
         isMusicCaptureRunning = false
         musicSyncStatus = .stopped
         renderKernel.resetMusicStopped()
+    }
+
+    internal func disarmWaitingMusicSyncIfNeeded() {
+        guard musicSyncStatus.isWaitingForTarget else { return }
+        resetMusicCaptureStateToStopped()
     }
 
     public func selectMusicSource(_ source: MusicSource) async {
@@ -419,13 +422,13 @@ extension OpenDXSession {
         let isSystemAudioActiveOrWaiting: Bool
         switch musicSyncStatus {
         case let .listening(source, _), let .waitingForTarget(source, _):
-            isSystemAudioActiveOrWaiting = source == .pc || source == .pcdevice
+            isSystemAudioActiveOrWaiting = source.usesSystemAudio
         case .stopped, .controllerMicActive, .permissionDenied, .unavailable:
             isSystemAudioActiveOrWaiting = false
         }
 
         guard isSystemAudioActiveOrWaiting,
-              settings.musicSrc == .pc || settings.musicSrc == .pcdevice else {
+              settings.musicSrc.usesSystemAudio else {
             return
         }
 
@@ -443,23 +446,16 @@ extension OpenDXSession {
             return
         }
 
-        musicCaptureGeneration &+= 1
-        let generation = musicCaptureGeneration
-        desiredMusicCaptureGeneration = generation
-        activeAudioTargetReconcileGeneration = nil
-        pendingAudioTargetReconcile = false
+        let attachMode: MusicCaptureAttachMode = musicSyncStatus.isWaitingForTarget ? .attachFromWait : .liveHotSwap
         let activeSource = settings.musicSrc
-
-        await environment.audioCapture.stopCapture()
-        guard musicCaptureGeneration == generation else { return }
-        isMusicCaptureRunning = false
+        guard let generation = await beginNewMusicCaptureGeneration() else { return }
 
         await startAudioCaptureMusicSync(
             source: activeSource,
             inputKind: .systemAudio,
             userInitiated: true,
             generation: generation,
-            isHotSwap: true
+            attachMode: attachMode
         )
     }
 
@@ -576,24 +572,23 @@ extension OpenDXSession {
     }
 
     public func startMusicSync(userInitiated: Bool = true) async {
-        musicCaptureGeneration &+= 1
-        let generation = musicCaptureGeneration
-        desiredMusicCaptureGeneration = settings.musicSrc == .device ? nil : generation
-        activeAudioTargetReconcileGeneration = nil
-        pendingAudioTargetReconcile = false
+        await startMusicSync(userInitiated: userInitiated, attachMode: .explicitStart)
+    }
 
-        await environment.audioCapture.stopCapture()
-        guard musicCaptureGeneration == generation else { return }
-        isMusicCaptureRunning = false
+    internal func startMusicSync(userInitiated: Bool, attachMode: MusicCaptureAttachMode) async {
+        let source = settings.musicSrc
+        guard let generation = await beginNewMusicCaptureGeneration(desiresCapture: source != .device) else {
+            return
+        }
 
-        switch settings.musicSrc {
+        switch source {
         case .pc:
             await startAudioCaptureMusicSync(
                 source: .pc,
                 inputKind: .systemAudio,
                 userInitiated: userInitiated,
                 generation: generation,
-                isHotSwap: false
+                attachMode: attachMode
             )
         case .device:
             await startControllerBuiltInMicSync()
@@ -603,7 +598,7 @@ extension OpenDXSession {
                 inputKind: .systemAudio,
                 userInitiated: userInitiated,
                 generation: generation,
-                isHotSwap: false
+                attachMode: attachMode
             )
         case .mic:
             await startAudioCaptureMusicSync(
@@ -611,7 +606,7 @@ extension OpenDXSession {
                 inputKind: .microphone,
                 userInitiated: userInitiated,
                 generation: generation,
-                isHotSwap: false
+                attachMode: attachMode
             )
         }
     }
@@ -652,15 +647,8 @@ extension OpenDXSession {
     }
 
     public func stopMusicSync() async {
-        musicCaptureGeneration &+= 1
-        desiredMusicCaptureGeneration = nil
-        armedMusicWaitUserInitiated = false
-        activeAudioTargetReconcileGeneration = nil
-        pendingAudioTargetReconcile = false
+        resetMusicCaptureStateToStopped()
         await environment.audioCapture.stopCapture()
-        isMusicCaptureRunning = false
-        musicSyncStatus = .stopped
-        renderKernel.resetMusicStopped()
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
         if settings.mode == .hardware {
@@ -671,15 +659,46 @@ extension OpenDXSession {
     }
 
     internal func suspendMusicCaptureForLifecycle() async {
-        musicCaptureGeneration &+= 1
+        resetMusicCaptureStateToStopped()
+        await environment.audioCapture.stopCapture()
+    }
+
+    private func failMusicCapturePermissionDenied(_ kind: AudioInputKind, message: String) {
+        desiredMusicCaptureGeneration = nil
+        musicSyncStatus = .permissionDenied(kind, message)
+        statusMessage = message
+    }
+
+    private func handleMusicCaptureStartFailure(
+        error: any Error,
+        source: MusicSource,
+        generation: UInt64
+    ) {
+        guard musicCaptureGeneration == generation else { return }
         desiredMusicCaptureGeneration = nil
         armedMusicWaitUserInitiated = false
-        activeAudioTargetReconcileGeneration = nil
         pendingAudioTargetReconcile = false
-        await environment.audioCapture.stopCapture()
         isMusicCaptureRunning = false
-        musicSyncStatus = .stopped
+        if source == .pcdevice {
+            settings.hardwareMusicSyncActive = false
+        }
         renderKernel.resetMusicStopped()
+        if let captureError = error as? AudioCaptureError {
+            switch captureError {
+            case let .permissionDenied(kind, message):
+                musicSyncStatus = .permissionDenied(kind, message)
+                statusMessage = message
+            case let .unavailable(_, message), let .hardwareFailure(_, message):
+                musicSyncStatus = .unavailable(message)
+                statusMessage = message
+            }
+        } else {
+            let message = error.localizedDescription
+            musicSyncStatus = .unavailable(message)
+            statusMessage = message
+        }
+        appendDebugLog("Music capture failed: \(error.localizedDescription)")
+        invalidateFrameCache()
     }
 
     private static let systemAudioPermissionMessage =
@@ -693,16 +712,14 @@ extension OpenDXSession {
         inputKind: AudioInputKind,
         userInitiated: Bool,
         generation: UInt64,
-        isHotSwap: Bool
+        attachMode: MusicCaptureAttachMode
     ) async {
         switch inputKind {
         case .microphone:
             let auth = environment.audioCapture.authorizationStatus(for: .microphone)
             if !userInitiated {
                 guard auth == .authorized else {
-                    desiredMusicCaptureGeneration = nil
-                    musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                    statusMessage = Self.microphonePermissionMessage
+                    failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                     return
                 }
             } else {
@@ -713,15 +730,11 @@ extension OpenDXSession {
                     let granted = await environment.audioCapture.requestAuthorization(for: .microphone)
                     guard musicCaptureGeneration == generation else { return }
                     guard granted else {
-                        desiredMusicCaptureGeneration = nil
-                        musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                        statusMessage = Self.microphonePermissionMessage
+                        failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                         return
                     }
                 case .denied, .restricted:
-                    desiredMusicCaptureGeneration = nil
-                    musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                    statusMessage = Self.microphonePermissionMessage
+                    failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                     return
                 }
             }
@@ -729,15 +742,11 @@ extension OpenDXSession {
         case .systemAudio:
             let auth = environment.audioCapture.authorizationStatus(for: .systemAudio)
             if auth == .denied || auth == .restricted {
-                desiredMusicCaptureGeneration = nil
-                musicSyncStatus = .permissionDenied(.systemAudio, Self.systemAudioPermissionMessage)
-                statusMessage = Self.systemAudioPermissionMessage
+                failMusicCapturePermissionDenied(.systemAudio, message: Self.systemAudioPermissionMessage)
                 return
             }
             if !userInitiated && !settings.hasConfirmedSystemAudioPermission {
-                desiredMusicCaptureGeneration = nil
-                musicSyncStatus = .permissionDenied(.systemAudio, Self.systemAudioPermissionMessage)
-                statusMessage = Self.systemAudioPermissionMessage
+                failMusicCapturePermissionDenied(.systemAudio, message: Self.systemAudioPermissionMessage)
                 return
             }
         }
@@ -757,47 +766,13 @@ extension OpenDXSession {
             ) { chunk in
                 ringBuffer.append(chunk)
             }
-        } catch let err as AudioCaptureError {
-            guard musicCaptureGeneration == generation else { return }
-            desiredMusicCaptureGeneration = nil
-            armedMusicWaitUserInitiated = false
-            pendingAudioTargetReconcile = false
-            isMusicCaptureRunning = false
-            if source == .pcdevice {
-                settings.hardwareMusicSyncActive = false
-            }
-            renderKernel.resetMusicStopped()
-            switch err {
-            case let .permissionDenied(kind, message):
-                musicSyncStatus = .permissionDenied(kind, message)
-                statusMessage = message
-            case let .unavailable(_, message), let .hardwareFailure(_, message):
-                musicSyncStatus = .unavailable(message)
-                statusMessage = message
-            }
-            appendDebugLog("Music capture failed: \(err.localizedDescription)")
-            invalidateFrameCache()
-            return
         } catch {
-            guard musicCaptureGeneration == generation else { return }
-            desiredMusicCaptureGeneration = nil
-            armedMusicWaitUserInitiated = false
-            pendingAudioTargetReconcile = false
-            isMusicCaptureRunning = false
-            if source == .pcdevice {
-                settings.hardwareMusicSyncActive = false
-            }
-            renderKernel.resetMusicStopped()
-            let message = error.localizedDescription
-            musicSyncStatus = .unavailable(message)
-            statusMessage = message
-            appendDebugLog("Music capture failed: \(message)")
-            invalidateFrameCache()
+            handleMusicCaptureStartFailure(error: error, source: source, generation: generation)
             return
         }
 
         guard musicCaptureGeneration == generation else {
-            if startResult == .attached && !isMusicCaptureRunning {
+            if startResult == .attached && desiredMusicCaptureGeneration == nil {
                 await environment.audioCapture.stopCapture()
             }
             return
@@ -806,12 +781,14 @@ extension OpenDXSession {
         switch startResult {
         case .waitingForTarget:
             let nextStatus = MusicSyncStatus.waitingForTarget(source, captureTarget)
-            let shouldSwitchToMusicMode = !isHotSwap || (source == .pcdevice && settings.mode == .hardware)
+            let shouldSwitchToMusicMode = (attachMode == .explicitStart)
+                || (source == .pcdevice && settings.mode == .hardware && settings.hardwareMusicSyncActive)
             let targetMode = shouldSwitchToMusicMode ? LightingMode.music : settings.mode
             let wasAlreadyWaitingForSameTarget = (musicSyncStatus == nextStatus)
                 && !isMusicCaptureRunning
                 && settings.mode == targetMode
                 && !settings.hardwareMusicSyncActive
+            desiredMusicCaptureGeneration = nil
             armedMusicWaitUserInitiated = userInitiated
             isMusicCaptureRunning = false
             musicSyncStatus = nextStatus
@@ -841,21 +818,40 @@ extension OpenDXSession {
         if source == .pcdevice {
             let idx = max(0, min(255, settings.devMusicIdx))
             settings.devMusicIdx = idx
-            let shouldSendHardwareInit = !isHotSwap || settings.mode != .hardware || !settings.hardwareMusicSyncActive
-            settings.mode = .hardware
-            settings.hardwareMusicSyncActive = true
-            isHardwareLightTurnedOff = false
+
+            let shouldEnterHardwareMode: Bool
+            let shouldSendHardwareInit: Bool
+            switch attachMode {
+            case .explicitStart:
+                shouldEnterHardwareMode = true
+                shouldSendHardwareInit = settings.power
+            case .attachFromWait:
+                let isWaitingInMusicOrHardwareMusic = settings.mode == .music
+                    || (settings.mode == .hardware && settings.hardwareMusicSyncActive)
+                shouldEnterHardwareMode = isWaitingInMusicOrHardwareMusic
+                shouldSendHardwareInit = isWaitingInMusicOrHardwareMusic && settings.power
+            case .liveHotSwap:
+                shouldEnterHardwareMode = settings.mode == .hardware && settings.hardwareMusicSyncActive
+                shouldSendHardwareInit = false
+            }
+
+            if shouldEnterHardwareMode {
+                settings.mode = .hardware
+                settings.hardwareMusicSyncActive = true
+                isHardwareLightTurnedOff = !settings.power
+            }
+
             if shouldSendHardwareInit {
                 hardwarePowerGeneration &+= 1
                 await sendControllerMusicEffect(index: idx)
                 guard musicCaptureGeneration == generation else {
-                    if !isMusicCaptureRunning {
+                    if desiredMusicCaptureGeneration == nil {
                         await environment.audioCapture.stopCapture()
                     }
                     return
                 }
             }
-        } else if !isHotSwap {
+        } else if attachMode == .explicitStart {
             settings.mode = .music
             settings.hardwareMusicSyncActive = false
         }
