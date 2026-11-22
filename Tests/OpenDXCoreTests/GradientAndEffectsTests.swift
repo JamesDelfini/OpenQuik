@@ -532,16 +532,22 @@ struct GradientAndEffectsTests {
         await session.renderTick() // dt = 0
         #expect(session.previewColors == Array(repeating: LEDColor.black, count: 20))
 
-        // Rebuild heat, then change LED count -> resets cleanly
-        await advanceAndRender(session: session, clock: harness.clock, seconds: 2.0, maxStep: 0.05)
+        // Rebuild active heat right before changing LED count -> proves setLEDCount resets live heat cleanly
+        for _ in 0..<80 where !session.previewColors.contains(where: { $0 != .black }) {
+            harness.clock.advance(by: 0.05)
+            await session.renderTick()
+        }
         #expect(session.previewColors.contains { $0 != .black })
 
         session.setLEDCount(25)
         await session.renderTick() // dt = 0
         #expect(session.previewColors == Array(repeating: LEDColor.black, count: 25))
 
-        // Rebuild heat, then change LED count away and back without intervening tick -> still resets cleanly
-        await advanceAndRender(session: session, clock: harness.clock, seconds: 2.0, maxStep: 0.05)
+        // Rebuild active heat, then change LED count away and back without intervening tick -> still resets cleanly
+        for _ in 0..<80 where !session.previewColors.contains(where: { $0 != .black }) {
+            harness.clock.advance(by: 0.05)
+            await session.renderTick()
+        }
         #expect(session.previewColors.contains { $0 != .black })
 
         session.setLEDCount(12)

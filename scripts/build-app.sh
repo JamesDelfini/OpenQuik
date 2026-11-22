@@ -27,6 +27,11 @@ cd "${REPO_ROOT}"
 
 echo "==> Building ${APP_DISPLAY_NAME} (${CONFIGURATION})..."
 SWIFT_BUILD_ARGS=(-c "${CONFIGURATION}" --product "${EXECUTABLE_NAME}")
+if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]] || ! mkdir -p "${HOME}/Library/org.swift.swiftpm/cache" 2>/dev/null; then
+    export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-cache}"
+    export SWIFT_MODULECACHE_PATH="${SWIFT_MODULECACHE_PATH:-/tmp/swift-cache}"
+    SWIFT_BUILD_ARGS+=(--disable-sandbox)
+fi
 if [[ -n "${SWIFT_BUILD_EXTRA_FLAGS:-}" ]]; then
     # shellcheck disable=SC2206
     EXTRA_FLAGS=(${SWIFT_BUILD_EXTRA_FLAGS})
