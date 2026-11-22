@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import Testing
 @testable import OpenDXCore
 
@@ -934,6 +936,7 @@ struct MusicSyncTests {
         session.setMusicRainbow(false)
         session.setMusicColor(.white)
         session.setMusicSensitivity(100)
+        session.setShowLiveMusicTelemetry(true)
         await session.startMusicSync()
 
         // Balanced (default) in Bass pulse & Beat flash -> true black in silence
@@ -1006,6 +1009,7 @@ struct MusicSyncTests {
             session.setMusicRainbow(false)
             session.setMusicColor(.white)
             session.setMusicSensitivity(100)
+            session.setShowLiveMusicTelemetry(true)
             session.updateMusicDimming {
                 $0.autoGainFloor = 1.0
                 $0.noiseGate = 0.0
@@ -1049,6 +1053,7 @@ struct MusicSyncTests {
         peakSession.setMusicRainbow(false)
         peakSession.setMusicColor(.white)
         peakSession.setMusicSensitivity(150)
+        peakSession.setShowLiveMusicTelemetry(true)
         peakSession.updateMusicDimming {
             $0.autoGainFloor = 1.0
             $0.noiseGate = 0.0
@@ -1130,7 +1135,201 @@ struct MusicSyncTests {
         #expect(decoded.musicDimming == .balanced)
     }
 
-    // MARK: - Slice 8: Per-App Audio Target Discovery, Persistence, Scope & Live Hot-Swap
+    // MARK: - Slice 8: Opt-In Live Music Telemetry Toggle
+
+    @Test("Live Music Telemetry defaults to false and decodes safely from v1.0.0 JSON missing the key")
+    func liveMusicTelemetryDefaultAndBackwardCompatibleDecoding() throws {
+        let freshHarness = TestHarness()
+        let freshSession = freshHarness.makeSession()
+        #expect(freshSession.settings.showLiveMusicTelemetry == false)
+        #expect(freshSession.musicDimmingTelemetry == .empty)
+
+        // Realistic v1.0.0 persisted JSON without showLiveMusicTelemetry
+        let v100JSON = #"{"mode":"music","music":"spectrum","musicSrc":"pc","sens":115,"hasLaunchedBefore":true}"#.data(using: .utf8)!
+        let upgradedHarness = TestHarness(initialSettingsData: v100JSON)
+        let upgradedSession = upgradedHarness.makeSession()
+        #expect(upgradedSession.settings.mode == .music)
+        #expect(upgradedSession.settings.sens == 115)
+        #expect(upgradedSession.settings.showLiveMusicTelemetry == false)
+
+        let decoded = try JSONDecoder().decode(AppSettings.self, from: v100JSON)
+        #expect(decoded.showLiveMusicTelemetry == false)
+    }
+
+    @Test("Live Music Telemetry skips computation and observable updates while off, and populates immediately when turned on during active Music Sync")
+    func liveMusicTelemetrySkippedWhileOffAndPopulatedWhileOn() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(6)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+        session.setMusicMirror(false)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+
+        #expect(session.settings.showLiveMusicTelemetry == false)
+
+        // Track observable mutations on musicDimmingTelemetry while off
+        let offChangeCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.musicDimmingTelemetry
+        } onChange: {
+            offChangeCount.withLock { $0 += 1 }
+        }
+
+        // Stopped tick while telemetry is off must leave telemetry empty and emit 0 observable updates
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+        #expect(session.musicDimmingTelemetry == .empty)
+        #expect(offChangeCount.withLock { $0 } == 0)
+
+        // Active Music Sync with loud audio while telemetry is off: LEDs & wire output work normally, telemetry stays empty
+        await session.startMusicSync()
+        for _ in 0..<3 {
+            harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+            harness.clock.advance(by: 0.033)
+            await session.renderTick()
+        }
+        #expect(session.previewColors.reduce(0) { $0 + Self.brightnessSum($1) } > 0)
+        #expect(!harness.transport.sentSerialFrames.isEmpty)
+        #expect(session.musicDimmingTelemetry == .empty)
+        #expect(offChangeCount.withLock { $0 } == 0)
+
+        // Turning Live Music Telemetry on while Music Sync is active populates live metrics on the very next tick
+        let onChangeCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.musicDimmingTelemetry
+        } onChange: {
+            onChangeCount.withLock { $0 += 1 }
+        }
+
+        session.setShowLiveMusicTelemetry(true)
+        #expect(session.settings.showLiveMusicTelemetry == true)
+
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        await session.renderTick()
+
+        let telemetry = session.musicDimmingTelemetry
+        #expect(onChangeCount.withLock { $0 } == 1)
+        #expect(telemetry.rawFrameMax > 0)
+        #expect(telemetry.gatedLevel > 0)
+        #expect(telemetry.autoGainPeak > 0)
+        #expect(telemetry.effectiveBoost > 0)
+        #expect(telemetry.wireMaxChannel > 0)
+        #expect(telemetry.wireMeanChannel > 0)
+        #expect(telemetry.totalLEDCount == 6)
+        #expect(telemetry.darkLEDCount < 6)
+    }
+
+    @Test("Turning Live Music Telemetry off immediately resets stale metrics to empty, skips offloaded live updates, and resumes immediately when turned back on")
+    func liveMusicTelemetryResetOnToggleOffAndResumeOnToggleOn() async throws {
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setLEDCount(6)
+        session.setMusicSource(.pc)
+        session.setMusicStyle(.spectrum)
+        session.setMusicMirror(false)
+        session.setMusicRainbow(false)
+        session.setMusicColor(.white)
+        session.setShowLiveMusicTelemetry(true)
+        await session.startMusicSync()
+        session.startRenderLoop()
+        defer { session.stopRenderLoop() }
+
+        // Live offloaded tick populates telemetry while enabled
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.033)
+        harness.clock.fireRepeatingTick()
+        for _ in 0..<200 {
+            if !harness.transport.sentSerialFrames.isEmpty && !session.isWriteInFlight { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(!harness.transport.sentSerialFrames.isEmpty)
+        #expect(session.musicDimmingTelemetry.rawFrameMax > 0)
+        #expect(session.musicDimmingTelemetry.wireMaxChannel > 0)
+        #expect(session.musicDimmingTelemetry.totalLEDCount == 6)
+
+        // Turning off immediately resets stale metrics to .empty before any subsequent tick
+        session.setShowLiveMusicTelemetry(false)
+        #expect(session.settings.showLiveMusicTelemetry == false)
+        #expect(session.musicDimmingTelemetry == .empty)
+
+        // Subsequent live offloaded and synchronous ticks must skip telemetry & emit zero observable mutations
+        let offChangeCount = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = session.musicDimmingTelemetry
+        } onChange: {
+            offChangeCount.withLock { $0 += 1 }
+        }
+
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 600.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.2)
+        harness.clock.fireRepeatingTick()
+        for _ in 0..<200 {
+            if !harness.transport.sentSerialFrames.isEmpty && !session.isWriteInFlight { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(!harness.transport.sentSerialFrames.isEmpty)
+
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 100.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.2)
+        await session.renderTick()
+
+        #expect(session.musicDimmingTelemetry == .empty)
+        #expect(offChangeCount.withLock { $0 } == 0)
+
+        // Turning telemetry back on resumes live updates immediately on the next offloaded tick (even within < 0.1s)
+        session.setShowLiveMusicTelemetry(true)
+        harness.transport.clearSent()
+        harness.audio.pushPCM(Self.sineChunk(frequencyHz: 1200.0, amplitude: 0.8))
+        harness.clock.advance(by: 0.02)
+        harness.clock.fireRepeatingTick()
+        for _ in 0..<200 {
+            if !harness.transport.sentSerialFrames.isEmpty && !session.isWriteInFlight { break }
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        #expect(!harness.transport.sentSerialFrames.isEmpty)
+        #expect(session.musicDimmingTelemetry.rawFrameMax > 0)
+        #expect(session.musicDimmingTelemetry.wireMaxChannel > 0)
+        #expect(session.musicDimmingTelemetry.totalLEDCount == 6)
+    }
+
+    @Test("Live Music Telemetry toggle preference persists cleanly across restarts via the debounced settings store")
+    func liveMusicTelemetryPersistenceRoundTrip() async {
+        let harness = TestHarness()
+        let session1 = harness.makeSession()
+        #expect(session1.settings.showLiveMusicTelemetry == false)
+        #expect(harness.store.saveCount == 0)
+
+        // Enabling schedules a debounced save (300 ms)
+        session1.setShowLiveMusicTelemetry(true)
+        harness.clock.advance(by: 0.1)
+        #expect(harness.store.saveCount == 0)
+
+        harness.clock.advance(by: 0.25)
+        await Task.yield()
+        #expect(harness.store.saveCount == 1)
+
+        // Fresh session restores enabled preference
+        let session2 = harness.makeSession()
+        #expect(session2.settings.showLiveMusicTelemetry == true)
+
+        // Disabling persists cleanly back to false across restart
+        session2.setShowLiveMusicTelemetry(false)
+        harness.clock.advance(by: 0.35)
+        await Task.yield()
+        #expect(harness.store.saveCount == 2)
+
+        let session3 = harness.makeSession()
+        #expect(session3.settings.showLiveMusicTelemetry == false)
+    }
+
+    // MARK: - Slice 9: Per-App Audio Target Discovery, Persistence, Scope & Live Hot-Swap
 
     @Test("musicAudioTarget defaults to All Mac Audio, decodes v1.0.0 settings safely, and round-trips selected application targets")
     func audioTargetDefaultsBackwardCompatibilityAndPersistence() async throws {

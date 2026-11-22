@@ -365,6 +365,15 @@ extension OpenDXSession {
         invalidateFrameCache()
     }
 
+    public func setShowLiveMusicTelemetry(_ enabled: Bool) {
+        settings.showLiveMusicTelemetry = enabled
+        lastMusicTelemetryUpdateTime = -1
+        if !enabled, musicDimmingTelemetry != .empty {
+            musicDimmingTelemetry = .empty
+        }
+        scheduleSettingsSave()
+    }
+
     public func setControllerMusicEffectIndex(_ index: Int) async {
         let clamped = max(0, min(255, index))
         settings.devMusicIdx = clamped

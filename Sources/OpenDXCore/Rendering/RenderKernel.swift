@@ -6,6 +6,7 @@ internal struct RenderFrameRequest: Sendable {
     let overrideActive: Bool
     let isMusicCaptureRunning: Bool
     let musicDimming: MusicDimmingSettings
+    let collectMusicTelemetry: Bool
 }
 
 internal struct RenderedFrameOutput: Sendable {
@@ -105,7 +106,7 @@ internal final class RenderKernel: @unchecked Sendable {
                     guard request.isMusicCaptureRunning else {
                         return (
                             Array(repeating: .black, count: n),
-                            MusicDimmingTelemetry(totalLEDCount: n)
+                            request.collectMusicTelemetry ? MusicDimmingTelemetry(totalLEDCount: n) : nil
                         )
                     }
                     let sampleRate = audioBuffer.snapshot(into: &scratchSamples)
@@ -113,7 +114,8 @@ internal final class RenderKernel: @unchecked Sendable {
                     let rendered = musicRenderer.render(
                         context: request.context,
                         dsp: musicDSP,
-                        dimming: request.musicDimming
+                        dimming: request.musicDimming,
+                        collectTelemetry: request.collectMusicTelemetry
                     )
                     return (rendered.colors, rendered.telemetry)
                 }

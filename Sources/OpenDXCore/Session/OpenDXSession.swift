@@ -365,7 +365,9 @@ public final class OpenDXSession {
     }
 
     public func setBrightness(_ brightness: Int) {
-        settings.brightness = max(0, min(100, brightness))
+        let clamped = max(0, min(100, brightness))
+        guard settings.brightness != clamped else { return }
+        settings.brightness = clamped
         scheduleSettingsSave()
     }
 
@@ -528,7 +530,8 @@ public final class OpenDXSession {
             context: RenderContext(ledCount: n, time: elapsedTime, dt: dt, settings: settings),
             overrideActive: overrideActive,
             isMusicCaptureRunning: isMusicCaptureRunning,
-            musicDimming: effectiveMusicDimming
+            musicDimming: effectiveMusicDimming,
+            collectMusicTelemetry: settings.showLiveMusicTelemetry
         )
 
         let rendered: RenderedFrameOutput
@@ -544,7 +547,8 @@ public final class OpenDXSession {
             rendered = renderKernel.computeFrame(request)
         }
 
-        if let telemetry = rendered.musicTelemetry,
+        if settings.showLiveMusicTelemetry,
+           let telemetry = rendered.musicTelemetry,
            !offloadCompute || lastMusicTelemetryUpdateTime < 0 || (now - lastMusicTelemetryUpdateTime) >= 0.1 {
             if musicDimmingTelemetry != telemetry {
                 musicDimmingTelemetry = telemetry

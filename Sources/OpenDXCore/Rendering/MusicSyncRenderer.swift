@@ -30,8 +30,9 @@ final class MusicSyncRenderer {
     func render(
         context: RenderContext,
         dsp: MusicDSP,
-        dimming: MusicDimmingSettings = .default
-    ) -> (colors: [LEDColor], telemetry: MusicDimmingTelemetry) {
+        dimming: MusicDimmingSettings = .default,
+        collectTelemetry: Bool = true
+    ) -> (colors: [LEDColor], telemetry: MusicDimmingTelemetry?) {
         let n = max(1, min(253, context.ledCount))
         let dt = context.dt
         let t = context.time
@@ -84,14 +85,16 @@ final class MusicSyncRenderer {
         let level = norm(dsp.bandLevel(lowHz: 40, highHz: 8000))
         let denom = mirror ? Double(n) / 2.0 : Double(n)
 
-        let telemetry = MusicDimmingTelemetry(
-            rawFrameMax: frameMax,
-            autoGainPeak: peak,
-            effectiveBoost: peak > 0 ? gain / peak : 0,
-            gatedBass: bass,
-            gatedLevel: level,
-            totalLEDCount: n
-        )
+        let telemetry: MusicDimmingTelemetry? = collectTelemetry
+            ? MusicDimmingTelemetry(
+                rawFrameMax: frameMax,
+                autoGainPeak: peak,
+                effectiveBoost: peak > 0 ? gain / peak : 0,
+                gatedBass: bass,
+                gatedLevel: level,
+                totalLEDCount: n
+            )
+            : nil
 
         let colors: [LEDColor]
         switch settings.music {

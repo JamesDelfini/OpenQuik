@@ -202,6 +202,10 @@ public enum MusicSource: String, CaseIterable, Codable, Sendable, Identifiable {
         case .mic: return "Mac microphone → effects in this app → USB"
         }
     }
+
+    public var isAppRendered: Bool {
+        self == .pc || self == .mic
+    }
 }
 
 public enum AudioTarget: Equatable, Hashable, Sendable {
@@ -435,6 +439,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var musicRainbow: Bool
     public var musicMirror: Bool
     public var musicDimming: MusicDimmingSettings
+    public var showLiveMusicTelemetry: Bool
 
     public var syncStyle: ScreenSyncStyle
     public var smooth: Int
@@ -484,6 +489,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         musicRainbow: Bool = true,
         musicMirror: Bool = true,
         musicDimming: MusicDimmingSettings = .default,
+        showLiveMusicTelemetry: Bool = false,
         syncStyle: ScreenSyncStyle = .edges,
         smooth: Int = 40,
         satBoost: Int = 25,
@@ -528,6 +534,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.musicRainbow = musicRainbow
         self.musicMirror = musicMirror
         self.musicDimming = musicDimming.clamped()
+        self.showLiveMusicTelemetry = showLiveMusicTelemetry
         self.syncStyle = syncStyle
         self.smooth = smooth
         self.satBoost = satBoost
@@ -594,6 +601,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.musicRainbow = try c.decodeIfPresent(Bool.self, forKey: .musicRainbow) ?? defaults.musicRainbow
         self.musicMirror = try c.decodeIfPresent(Bool.self, forKey: .musicMirror) ?? defaults.musicMirror
         self.musicDimming = (try c.decodeIfPresent(MusicDimmingSettings.self, forKey: .musicDimming) ?? defaults.musicDimming).clamped()
+        self.showLiveMusicTelemetry = try c.decodeIfPresent(Bool.self, forKey: .showLiveMusicTelemetry) ?? defaults.showLiveMusicTelemetry
         self.syncStyle = try c.decodeIfPresent(ScreenSyncStyle.self, forKey: .syncStyle) ?? defaults.syncStyle
         self.smooth = try c.decodeIfPresent(Int.self, forKey: .smooth) ?? defaults.smooth
         self.satBoost = try c.decodeIfPresent(Int.self, forKey: .satBoost) ?? defaults.satBoost
