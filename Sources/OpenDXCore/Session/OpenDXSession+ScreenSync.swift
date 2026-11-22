@@ -267,6 +267,7 @@ extension OpenDXSession {
                 }
             )
 
+            disarmWaitingMusicSyncIfNeeded()
             updateSettings { s in
                 s.mode = .screen
                 s.selectedDisplayUUID = target.uuid

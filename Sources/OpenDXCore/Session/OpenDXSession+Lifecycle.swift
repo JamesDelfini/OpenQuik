@@ -9,8 +9,10 @@ internal struct PreSleepSnapshot: Equatable {
     let power: Bool
     let mode: LightingMode
     let musicWasCaptureRunning: Bool
+    let musicWasWaitingForTarget: Bool
     let musicWasControllerMicActive: Bool
     let musicSource: MusicSource
+    let musicAudioTarget: AudioTarget
     let screenWasCaptureRunning: Bool
     let hardwareEffect: HardwareEffectSnapshot?
 }
@@ -159,7 +161,7 @@ extension OpenDXSession {
         stopLifecycleObserving()
         updateStreamingActivityAssertion()
 
-        if isMusicCaptureRunning || musicSyncStatus.isControllerMicActive {
+        if isMusicSyncActive {
             await suspendMusicCaptureForLifecycle()
         }
         if isScreenCaptureRunning {
@@ -200,8 +202,7 @@ extension OpenDXSession {
 
         let hardwareEffect: HardwareEffectSnapshot?
         if settings.mode == .hardware
-            && !isMusicCaptureRunning
-            && !musicSyncStatus.isControllerMicActive
+            && !isMusicSyncActive
             && !settings.hardwareMusicSyncActive
             && !isHardwareLightTurnedOff {
             hardwareEffect = HardwareEffectSnapshot(
@@ -216,8 +217,10 @@ extension OpenDXSession {
             power: settings.power,
             mode: settings.mode,
             musicWasCaptureRunning: isMusicCaptureRunning,
+            musicWasWaitingForTarget: musicSyncStatus.isWaitingForTarget,
             musicWasControllerMicActive: musicSyncStatus.isControllerMicActive,
             musicSource: settings.musicSrc,
+            musicAudioTarget: settings.musicAudioTarget,
             screenWasCaptureRunning: isScreenCaptureRunning,
             hardwareEffect: hardwareEffect
         )
@@ -233,7 +236,7 @@ extension OpenDXSession {
         updateStreamingActivityAssertion()
         appendDebugLog("System/display sleep: turning off strip and pausing captures")
 
-        if isMusicCaptureRunning || musicSyncStatus.isControllerMicActive {
+        if isMusicSyncActive {
             await suspendMusicCaptureForLifecycle()
         }
         if isScreenCaptureRunning {
@@ -279,8 +282,9 @@ extension OpenDXSession {
             settings.mode = snapshot.mode
             invalidateFrameCache()
 
-            if snapshot.musicWasCaptureRunning || snapshot.musicWasControllerMicActive {
+            if snapshot.musicWasCaptureRunning || snapshot.musicWasWaitingForTarget || snapshot.musicWasControllerMicActive {
                 settings.musicSrc = snapshot.musicSource
+                settings.musicAudioTarget = snapshot.musicAudioTarget
                 await autoResumeMusicSync()
             } else if snapshot.screenWasCaptureRunning {
                 await startScreenSync(requireExistingPermission: true)

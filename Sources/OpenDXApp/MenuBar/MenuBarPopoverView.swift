@@ -270,7 +270,18 @@ struct MenuBarPopoverView: View {
                 .fixedSize(horizontal: false, vertical: true)
         case .stopped:
             EmptyView()
-        default:
+        case .waitingForTarget:
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(.blue)
+                    .frame(width: 6, height: 6)
+                Text(session.musicSyncStatus.badgeText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        case .listening, .controllerMicActive:
             Text(session.musicSyncStatus.badgeText)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
