@@ -6,11 +6,8 @@ struct MenuBarPopoverView: View {
     let onOpenMainWindow: () -> Void
     let onQuit: () -> Void
 
-    private let pillGridColumns = [
-        GridItem(.flexible(), spacing: 6),
-        GridItem(.flexible(), spacing: 6),
-        GridItem(.flexible(), spacing: 6)
-    ]
+    private static let gridColumnCount = 3
+    private static let gridSpacing: CGFloat = 6
 
     private var brightnessBinding: Binding<Double> {
         Binding(
@@ -109,14 +106,12 @@ struct MenuBarPopoverView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                LazyVGrid(columns: pillGridColumns, spacing: 6) {
-                    ForEach(LightingMode.quickSwitchModes) { mode in
-                        compactPillButton(
-                            title: mode.shortName,
-                            isActive: session.settings.mode == mode
-                        ) {
-                            session.setMode(mode)
-                        }
+                pillGrid(items: LightingMode.quickSwitchModes) { mode in
+                    compactPillButton(
+                        title: mode.shortName,
+                        isActive: session.settings.mode == mode
+                    ) {
+                        session.setMode(mode)
                     }
                 }
             }
@@ -154,6 +149,7 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 310)
+        .fixedSize(horizontal: false, vertical: true)
         .background(Color(red: 0.10, green: 0.11, blue: 0.14))
         .preferredColorScheme(.dark)
     }
@@ -208,14 +204,12 @@ struct MenuBarPopoverView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
 
-            LazyVGrid(columns: pillGridColumns, spacing: 6) {
-                ForEach(MusicStyle.allCases) { style in
-                    compactPillButton(
-                        title: style.displayName,
-                        isActive: session.settings.music == style
-                    ) {
-                        session.setMusicStyle(style)
-                    }
+            pillGrid(items: MusicStyle.allCases) { style in
+                compactPillButton(
+                    title: style.displayName,
+                    isActive: session.settings.music == style
+                ) {
+                    session.setMusicStyle(style)
                 }
             }
         }
@@ -245,15 +239,37 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            LazyVGrid(columns: pillGridColumns, spacing: 6) {
-                ForEach(MusicDimmingPreset.selectablePresets) { preset in
-                    let isSelected = !session.musicDimmingCompareClassic
-                        && session.settings.musicDimming.preset == preset
-                    compactPillButton(
-                        title: preset.displayName,
-                        isActive: isSelected
-                    ) {
-                        session.setMusicDimmingPreset(preset)
+            pillGrid(items: MusicDimmingPreset.selectablePresets) { preset in
+                let isSelected = !session.musicDimmingCompareClassic
+                    && session.settings.musicDimming.preset == preset
+                compactPillButton(
+                    title: preset.displayName,
+                    isActive: isSelected
+                ) {
+                    session.setMusicDimmingPreset(preset)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func pillGrid<Item: Identifiable, Cell: View>(
+        items: [Item],
+        @ViewBuilder cell: @escaping (Item) -> Cell
+    ) -> some View {
+        let cols = Self.gridColumnCount
+        let rowCount = (items.count + cols - 1) / cols
+        VStack(alignment: .leading, spacing: Self.gridSpacing) {
+            ForEach(0..<rowCount, id: \.self) { row in
+                HStack(spacing: Self.gridSpacing) {
+                    ForEach(0..<cols, id: \.self) { col in
+                        let idx = row * cols + col
+                        if idx < items.count {
+                            cell(items[idx])
+                        } else {
+                            Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: 1)
+                        }
                     }
                 }
             }
