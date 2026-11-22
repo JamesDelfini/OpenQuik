@@ -8,6 +8,7 @@ internal struct HardwareEffectSnapshot: Equatable {
 internal struct PreSleepSnapshot: Equatable {
     let power: Bool
     let mode: LightingMode
+    let hardwareMusicSyncActive: Bool
     let musicWasCaptureRunning: Bool
     let musicWasWaitingForTarget: Bool
     let musicWasControllerMicActive: Bool
@@ -216,6 +217,7 @@ extension OpenDXSession {
         preSleepSnapshot = PreSleepSnapshot(
             power: settings.power,
             mode: settings.mode,
+            hardwareMusicSyncActive: settings.hardwareMusicSyncActive,
             musicWasCaptureRunning: isMusicCaptureRunning,
             musicWasWaitingForTarget: musicSyncStatus.isWaitingForTarget,
             musicWasControllerMicActive: musicSyncStatus.isControllerMicActive,
@@ -280,12 +282,15 @@ extension OpenDXSession {
         if let snapshot {
             settings.power = snapshot.power
             settings.mode = snapshot.mode
+            settings.hardwareMusicSyncActive = snapshot.hardwareMusicSyncActive
             invalidateFrameCache()
 
             if snapshot.musicWasCaptureRunning || snapshot.musicWasWaitingForTarget || snapshot.musicWasControllerMicActive {
                 settings.musicSrc = snapshot.musicSource
                 settings.musicAudioTarget = snapshot.musicAudioTarget
-                await autoResumeMusicSync()
+                let preserveNonMusicMode = snapshot.mode != .music
+                    && !(snapshot.mode == .hardware && snapshot.hardwareMusicSyncActive)
+                await autoResumeMusicSync(preserveCurrentMode: preserveNonMusicMode)
             } else if snapshot.screenWasCaptureRunning {
                 await startScreenSync(requireExistingPermission: true)
             } else if let hwEffect = snapshot.hardwareEffect, snapshot.power {
@@ -325,20 +330,21 @@ extension OpenDXSession {
         }
     }
 
-    private func autoResumeMusicSync() async {
+    private func autoResumeMusicSync(preserveCurrentMode: Bool = false) async {
+        let attachMode: MusicCaptureAttachMode = preserveCurrentMode ? .liveHotSwap : .explicitStart
         switch settings.musicSrc {
         case .pc, .mic:
-            await startMusicSync(userInitiated: false)
+            await startMusicSync(userInitiated: false, attachMode: attachMode)
         case .device:
             if connectionState.isConnected {
                 pendingDeviceMusicAutoResume = false
-                await startMusicSync(userInitiated: false)
+                await startMusicSync(userInitiated: false, attachMode: attachMode)
             } else {
                 pendingDeviceMusicAutoResume = true
-                await startMusicSync(userInitiated: false)
+                await startMusicSync(userInitiated: false, attachMode: attachMode)
             }
         case .pcdevice:
-            await startMusicSync(userInitiated: false)
+            await startMusicSync(userInitiated: false, attachMode: attachMode)
             if isMusicCaptureRunning && !connectionState.isConnected {
                 pendingDeviceMusicAutoResume = true
             }
@@ -354,7 +360,10 @@ extension OpenDXSession {
             case .device:
                 await startMusicSync(userInitiated: false)
             case .pcdevice:
-                if isMusicCaptureRunning && settings.mode == .hardware {
+                if isMusicCaptureRunning
+                    && settings.mode == .hardware
+                    && settings.hardwareMusicSyncActive
+                    && settings.power {
                     await sendControllerMusicEffect(index: settings.devMusicIdx)
                 }
             case .pc, .mic:
@@ -363,14 +372,20 @@ extension OpenDXSession {
             return
         }
 
-        if isMusicCaptureRunning && settings.musicSrc == .pcdevice && settings.mode == .hardware {
+        if isMusicCaptureRunning
+            && settings.musicSrc == .pcdevice
+            && settings.mode == .hardware
+            && settings.hardwareMusicSyncActive
+            && settings.power {
             await sendControllerMusicEffect(index: settings.devMusicIdx)
             return
         }
 
         if let pendingEffect = pendingHardwareEffectRestore, settings.mode == .hardware {
             pendingHardwareEffectRestore = nil
-            await sendRestoredHardwareEffect(pendingEffect)
+            if settings.power {
+                await sendRestoredHardwareEffect(pendingEffect)
+            }
         }
     }
 

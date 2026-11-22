@@ -206,6 +206,10 @@ public enum MusicSource: String, CaseIterable, Codable, Sendable, Identifiable {
     public var isAppRendered: Bool {
         self == .pc || self == .mic
     }
+
+    public var usesSystemAudio: Bool {
+        self == .pc || self == .pcdevice
+    }
 }
 
 public enum AudioTarget: Equatable, Hashable, Sendable {

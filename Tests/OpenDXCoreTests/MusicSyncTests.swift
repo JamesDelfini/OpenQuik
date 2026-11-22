@@ -2244,4 +2244,308 @@ struct MusicSyncTests {
         #expect(sessionC.settings.hasConfirmedSystemAudioPermission == false)
         #expect(harnessC.audio.activeTarget == nil)
     }
+
+    @Test("Stale async attach completion never queues stopCapture behind a newer in-flight or active live tap")
+    func staleAsyncAttachDoesNotTearDownNewerLiveTap() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+
+        // Scenario A: Gen N (Spotify) finishes startCapture while Gen N+1 (Chrome hot-swap) is still in-flight in startCapture
+        let harnessA = TestHarness()
+        let readyA = OSAllocatedUnfairLock(initialState: false)
+        harnessA.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return readyA.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let sessionA = harnessA.makeSession()
+        sessionA.setMusicSource(.pc)
+        await sessionA.selectAudioTarget(spotify)
+        await sessionA.startMusicSync(userInitiated: true)
+        #expect(sessionA.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        // Hold both Spotify (gen N) and Chrome (gen N+1) inside startCapture
+        readyA.withLock { $0 = true }
+        harnessA.audio.setHoldStartCapture { _, target in target == spotify || target == chrome }
+        harnessA.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { harnessA.audio.heldStartCaptureCount == 1 }
+
+        let swapTaskA = Task { await sessionA.selectAudioTarget(chrome) }
+        await Self.settle { harnessA.audio.heldStartCaptureCount == 2 }
+        let stopsWhileGen2InFlight = harnessA.audio.stopCount
+
+        // Release gen N (Spotify) FIRST while gen N+1 (Chrome) is still awaiting startCapture (isMusicCaptureRunning == false)
+        harnessA.audio.releaseNextHeldStartCapture()
+        await Self.settle { harnessA.audio.inFlightStartCaptureCount == 1 }
+        for _ in 0..<20 { await Task.yield() }
+
+        // Stale gen N MUST NOT queue stopCapture() while gen N+1 desires capture
+        #expect(harnessA.audio.stopCount == stopsWhileGen2InFlight)
+
+        // Now release gen N+1 (Chrome) -> completes cleanly with Chrome tap intact
+        harnessA.audio.setHoldStartCapture(nil)
+        harnessA.audio.releaseNextHeldStartCapture()
+        await swapTaskA.value
+
+        #expect(harnessA.audio.stopCount == stopsWhileGen2InFlight)
+        #expect(sessionA.isMusicCaptureRunning == true)
+        #expect(sessionA.musicSyncStatus == .listening(.pc, chrome))
+        #expect(harnessA.audio.activeTarget == chrome)
+
+        // Scenario B: Gen N (Spotify) resumes post-attach while Gen N+1 (.pcdevice Chrome) already attached
+        // and is awaiting RB 0x85 write (so isMusicCaptureRunning is still false while Chrome tap is live!)
+        let harnessB = TestHarness(devices: [Self.sampleSerialDevice])
+        let readyB = OSAllocatedUnfairLock(initialState: false)
+        harnessB.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return readyB.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let sessionB = harnessB.makeSession()
+        try await sessionB.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        sessionB.setMusicSource(.pcdevice)
+        await sessionB.selectAudioTarget(spotify)
+        await sessionB.startMusicSync(userInitiated: true)
+        #expect(sessionB.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+
+        // Gen N attaches Spotify and pauses before returning .attached to @MainActor
+        readyB.withLock { $0 = true }
+        harnessB.audio.setHoldStartCaptureAfterAttach { _, target in target == spotify }
+        harnessB.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { harnessB.audio.heldPostAttachStartCaptureCount == 1 }
+
+        // Gen N+1 hot-swaps to Chrome (attaches Chrome immediately), then holds on 0x85 USB write
+        harnessB.transport.setHoldWrites(true)
+        let swapTaskB = Task { await sessionB.selectAudioTarget(chrome) }
+        await Self.settle { harnessB.transport.inFlightWriteCount == 1 }
+        #expect(harnessB.audio.activeTarget == chrome)
+        #expect(sessionB.isMusicCaptureRunning == false)
+        let stopsBeforeStaleB = harnessB.audio.stopCount
+
+        // Stale gen N delivers .attached now -> MUST NOT call stopCapture() or tear down Chrome's live tap
+        harnessB.audio.setHoldStartCaptureAfterAttach(nil)
+        harnessB.audio.releaseAllHeldPostAttachStartCaptures()
+        await Self.settle { harnessB.audio.inFlightStartCaptureCount == 0 }
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(harnessB.audio.stopCount == stopsBeforeStaleB)
+        #expect(harnessB.audio.activeTarget == chrome)
+
+        harnessB.transport.setHoldWrites(false)
+        harnessB.transport.releaseAllHeldWrites()
+        await swapTaskB.value
+
+        #expect(sessionB.isMusicCaptureRunning == true)
+        #expect(sessionB.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(harnessB.audio.activeTarget == chrome)
+
+        // Scenario C: Gen N (.pcdevice Spotify) is suspended inside RB 0x85 write while Gen N+1 starts Chrome
+        let harnessC = TestHarness(devices: [Self.sampleSerialDevice])
+        let sessionC = harnessC.makeSession()
+        try await sessionC.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        sessionC.setMusicSource(.pcdevice)
+        await sessionC.selectAudioTarget(spotify)
+
+        harnessC.transport.setHoldWrites(true)
+        let startTaskC = Task { await sessionC.startMusicSync(userInitiated: true) }
+        await Self.settle { harnessC.transport.inFlightWriteCount == 1 }
+
+        // Gen N+1 starts Chrome while Gen N is still suspended in sendControllerMusicEffect
+        harnessC.audio.setHoldStartCapture { _, target in target == chrome }
+        await sessionC.selectAudioTarget(chrome)
+        let restartTaskC = Task { await sessionC.startMusicSync(userInitiated: true) }
+        await Self.settle { harnessC.audio.heldStartCaptureCount == 1 }
+        let stopsWhileGen2InFlightC = harnessC.audio.stopCount
+
+        // Release Gen N's held 0x85 write -> hits post-0x85 stale guard -> MUST NOT call stopCapture()
+        harnessC.transport.setHoldWrites(false)
+        harnessC.transport.releaseAllHeldWrites()
+        await startTaskC.value
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(harnessC.audio.stopCount == stopsWhileGen2InFlightC)
+
+        harnessC.audio.setHoldStartCapture(nil)
+        harnessC.audio.releaseAllHeldStartCaptures()
+        await restartTaskC.value
+
+        #expect(sessionC.isMusicCaptureRunning == true)
+        #expect(sessionC.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(harnessC.audio.activeTarget == chrome)
+    }
+
+    @Test("pcdevice preserves master power-off across initial start, auto-attach from wait, and live hot-swap without emitting RB 0x85 until powered on")
+    func pcDevicePowerOffPreservedAcrossInitialStartAutoAttachAndHotSwap() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+
+        // Case A: Armed wait -> user turns master power OFF -> target launches & auto-attaches -> NO 0x85 and NO 0x98 until power ON
+        let spotifyReady = OSAllocatedUnfairLock(initialState: false)
+        let harnessA = TestHarness(devices: [Self.sampleSerialDevice])
+        harnessA.audio.setStartResultHandler { _, target in
+            if target == spotify {
+                return spotifyReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let sessionA = harnessA.makeSession()
+        try await sessionA.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        sessionA.setMusicSource(.pcdevice)
+        await sessionA.setControllerMusicEffectIndex(6)
+        await sessionA.selectAudioTarget(spotify)
+        await sessionA.startMusicSync(userInitiated: true)
+        #expect(sessionA.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+
+        sessionA.setPower(false)
+        harnessA.transport.clearSent()
+
+        spotifyReady.withLock { $0 = true }
+        harnessA.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { sessionA.isMusicCaptureRunning }
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(sessionA.settings.power == false)
+        #expect(sessionA.settings.mode == .hardware)
+        #expect(sessionA.settings.hardwareMusicSyncActive == true)
+        #expect(sessionA.musicSyncStatus == .listening(.pcdevice, spotify))
+        #expect(!harnessA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        harnessA.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harnessA.clock.advance(by: 0.1)
+        await sessionA.renderTick()
+        #expect(!harnessA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x98 })
+
+        // Powering back on restores RB 0x85 [3, 6] and resumes 0x98 packets
+        harnessA.transport.clearSent()
+        sessionA.setPower(true)
+        await Self.settle {
+            harnessA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 }
+                && !sessionA.isWriteInFlight
+        }
+        #expect(harnessA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 })
+
+        harnessA.transport.clearSent()
+        harnessA.audio.pushPCM(Self.sineChunk(frequencyHz: 440.0, amplitude: 0.9))
+        harnessA.clock.advance(by: 0.1)
+        await sessionA.renderTick()
+        #expect(harnessA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x98 && $0[5] == 6 })
+
+        // Case B: Initial pcdevice start while power == false emits NO 0x85 until power ON
+        let harnessB = TestHarness(devices: [Self.sampleSerialDevice])
+        let sessionB = harnessB.makeSession()
+        try await sessionB.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        sessionB.setPower(false)
+        sessionB.setMusicSource(.pcdevice)
+        await sessionB.setControllerMusicEffectIndex(4)
+        harnessB.transport.clearSent()
+
+        await sessionB.startMusicSync(userInitiated: true)
+        #expect(sessionB.isMusicCaptureRunning == true)
+        #expect(sessionB.settings.power == false)
+        #expect(sessionB.settings.mode == .hardware)
+        #expect(sessionB.settings.hardwareMusicSyncActive == true)
+        #expect(!harnessB.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Hot-swapping target while power == false still emits NO 0x85
+        await sessionB.selectAudioTarget(chrome)
+        #expect(sessionB.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(!harnessB.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Helper process respawn while power == false still emits NO 0x85
+        let startsBeforeRespawn = harnessB.audio.startedCaptures.count
+        harnessB.audio.emitTargetProcessChanged("com.google.Chrome")
+        await Self.settle { harnessB.audio.startedCaptures.count > startsBeforeRespawn && sessionB.isMusicCaptureRunning }
+        #expect(!harnessB.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Turning power ON now sends RB 0x85 [3, 4]
+        sessionB.setPower(true)
+        await Self.settle {
+            harnessB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 4 }
+        }
+        #expect(harnessB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 4 })
+    }
+
+    @Test("pcdevice hot-swap and background helper respawn while in Static, Gradient, Effects, Screen, or manual Hardware never hijack mode or emit RB 0x85")
+    func pcDeviceHotSwapAndRespawnRespectNonHardwareModes() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let chrome = AudioTarget.application(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome")
+        let chromePlaying = AudioTargetApplication(bundleIdentifier: "com.google.Chrome", displayName: "Google Chrome", isPlayingAudio: true)
+
+        let chromeReady = OSAllocatedUnfairLock(initialState: true)
+        let harness = TestHarness(devices: [Self.sampleSerialDevice])
+        harness.audio.setAvailableTargets([chromePlaying])
+        harness.audio.setStartResultHandler { _, target in
+            if target == chrome {
+                return chromeReady.withLock { $0 } ? .attached : .waitingForTarget
+            }
+            return .attached
+        }
+        let session = harness.makeSession()
+        try await session.connect(to: Self.sampleSerialDevice, queryDeviceInfo: false)
+        session.setMusicSource(.pcdevice)
+        await session.setControllerMusicEffectIndex(5)
+        await session.selectAudioTarget(spotify)
+        await session.startMusicSync(userInitiated: true)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == true)
+
+        // 1. Switch to Static Color -> hot-swap target must NOT hijack mode or emit 0x85
+        session.setMode(.staticColor)
+        harness.transport.clearSent()
+        await session.selectAudioTarget(chrome)
+        #expect(session.settings.mode == .staticColor)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        #expect(session.isMusicCaptureRunning == true)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // 2. Switch to Effects -> background helper respawn must NOT hijack mode or emit 0x85
+        session.setMode(.effects)
+        harness.transport.clearSent()
+        let startsBeforeRespawn = harness.audio.startedCaptures.count
+        harness.audio.emitTargetProcessChanged("com.google.Chrome")
+        await Self.settle { harness.audio.startedCaptures.count > startsBeforeRespawn && session.isMusicCaptureRunning }
+        #expect(session.settings.mode == .effects)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, chrome))
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // 3. While in Effects, targeted app quits then relaunches -> stays in Effects without emitting 0x85
+        chromeReady.withLock { $0 = false }
+        harness.audio.emitTargetProcessChanged("com.google.Chrome")
+        await Self.settle { session.musicSyncStatus == .waitingForTarget(.pcdevice, chrome) }
+        #expect(session.settings.mode == .effects)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+
+        chromeReady.withLock { $0 = true }
+        harness.audio.emitTargetListChanged([chromePlaying])
+        await Self.settle { session.musicSyncStatus == .listening(.pcdevice, chrome) }
+        #expect(session.settings.mode == .effects)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // 4. Switch to Gradient -> hot-swap to All Mac Audio stays in Gradient with NO 0x85
+        session.setMode(.gradient)
+        harness.transport.clearSent()
+        await session.selectAudioTarget(.allSystemAudio)
+        #expect(session.settings.mode == .gradient)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, .allSystemAudio))
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // 5. Switch to manual Hardware effect (type=2, index=3) -> hot-swap to Spotify must NOT emit 0x85 [3, idx]
+        await session.sendHardwareEffect(type: 2, index: 3)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        harness.transport.clearSent()
+        await session.selectAudioTarget(spotify)
+        #expect(session.settings.mode == .hardware)
+        #expect(session.settings.hardwareMusicSyncActive == false)
+        #expect(session.musicSyncStatus == .listening(.pcdevice, spotify))
+        #expect(!harness.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+    }
 }

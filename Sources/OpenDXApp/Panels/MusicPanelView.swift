@@ -45,11 +45,11 @@ struct MusicPanelView: View {
     }
 
     private var isAppRenderedSource: Bool {
-        session.settings.musicSrc == .pc || session.settings.musicSrc == .mic
+        session.settings.musicSrc.isAppRendered
     }
 
     private var isSystemAudioSource: Bool {
-        session.settings.musicSrc == .pc || session.settings.musicSrc == .pcdevice
+        session.settings.musicSrc.usesSystemAudio
     }
 
     private var isControllerEffectSource: Bool {

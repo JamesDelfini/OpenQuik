@@ -1095,4 +1095,101 @@ struct LifecycleTests {
         #expect(s3.settings.mode == .hardware)
         #expect(h3.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 8 })
     }
+
+    @Test("pcdevice wake auto-resume and delayed USB reconnect preserve master power-off without emitting RB 0x85 until powered on")
+    func pcDeviceWakeAutoResumeAndReconnectRespectMasterPowerOff() async throws {
+        // Case A: Active pcdevice -> master power OFF -> sleep + USB drop -> wake & reconnect -> NO 0x85 until power ON
+        let initSettings = AppSettings(
+            mode: .hardware,
+            musicSrc: .pcdevice,
+            devMusicIdx: 6,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            power: true,
+            autoOffOnSleep: true,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true,
+            hardwareMusicSyncActive: true
+        )
+        let hA = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(initSettings)
+        )
+        let sA = hA.makeSession()
+        _ = await sA.startLifecycle()
+        #expect(sA.isMusicCaptureRunning == true)
+        #expect(sA.settings.mode == .hardware)
+
+        // Turn master power OFF (sends 0x97)
+        hA.transport.clearSent()
+        sA.setPower(false)
+        await Self.settle { hA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x97 } }
+
+        // Sleep + USB drop during sleep
+        hA.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sA.isSystemAsleep && !sA.isMusicCaptureRunning }
+        hA.transport.emit(.disconnected(deviceID: Self.sampleSerialDevice.id, errorDescription: "USB suspended"))
+        await Self.settle { sA.connectionState == .disconnected }
+
+        // Wake & reconnect -> must NOT emit RB 0x85 while power == false
+        hA.transport.clearSent()
+        hA.lifecycle.emit(.systemDidWake)
+        await Self.settle {
+            !sA.isSystemAsleep
+                && sA.connectionState == .connected(Self.sampleSerialDevice)
+                && sA.isMusicCaptureRunning
+        }
+        for _ in 0..<25 { await Task.yield() }
+
+        #expect(sA.settings.power == false)
+        #expect(sA.settings.mode == .hardware)
+        #expect(sA.settings.hardwareMusicSyncActive == true)
+        #expect(!hA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Turning power ON restores RB 0x85 [3, 6]
+        sA.setPower(true)
+        await Self.settle {
+            hA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 }
+        }
+        #expect(hA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 })
+
+        // Case B: Launch with pcdevice & power == false while disconnected -> controller later attaches -> NO 0x85 until power ON
+        let offlinePowerOffSettings = AppSettings(
+            mode: .hardware,
+            musicSrc: .pcdevice,
+            devMusicIdx: 7,
+            connType: .serial,
+            power: false,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true,
+            hardwareMusicSyncActive: true
+        )
+        let hB = TestHarness(
+            devices: [],
+            initialSettingsData: try JSONEncoder().encode(offlinePowerOffSettings)
+        )
+        let sB = hB.makeSession()
+        _ = await sB.startLifecycle()
+        #expect(sB.isMusicCaptureRunning == true)
+        #expect(sB.connectionState == .disconnected)
+
+        hB.transport.emit(.devicesChanged([Self.sampleSerialDevice]))
+        await Self.settle(maxYields: 400) {
+            sB.connectionState == .connected(Self.sampleSerialDevice)
+                && sB.autoConnectTask == nil
+                && !sB.isStreamingPaused
+        }
+        for _ in 0..<25 { await Task.yield() }
+
+        #expect(sB.connectionState == .connected(Self.sampleSerialDevice))
+        #expect(sB.settings.power == false)
+        #expect(!hB.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        sB.setPower(true)
+        await Self.settle {
+            hB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 7 }
+        }
+        #expect(hB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 7 })
+    }
 }

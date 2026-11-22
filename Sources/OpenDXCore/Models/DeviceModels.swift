@@ -159,6 +159,21 @@ public struct AudioTargetApplication: Identifiable, Equatable, Hashable, Codable
         return displayName.localizedCaseInsensitiveContains(trimmed)
             || bundleIdentifier.localizedCaseInsensitiveContains(trimmed)
     }
+
+    public static func sortedForDisplay<S: Sequence>(_ targets: S) -> [AudioTargetApplication]
+        where S.Element == AudioTargetApplication
+    {
+        targets.sorted { lhs, rhs in
+            if lhs.isPlayingAudio != rhs.isPlayingAudio {
+                return lhs.isPlayingAudio && !rhs.isPlayingAudio
+            }
+            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.bundleIdentifier.localizedCaseInsensitiveCompare(rhs.bundleIdentifier) == .orderedAscending
+        }
+    }
 }
 
 public enum AudioCaptureStartResult: Equatable, Sendable {

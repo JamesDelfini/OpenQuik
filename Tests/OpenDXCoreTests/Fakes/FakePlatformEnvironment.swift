@@ -403,6 +403,8 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         var startResultHandler: (@Sendable (AudioInputKind, AudioTarget) -> AudioCaptureStartResult)?
         var holdStartCapturePredicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?
         var heldStartContinuations: [CheckedContinuation<Void, Never>] = []
+        var holdPostAttachPredicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?
+        var heldPostAttachContinuations: [CheckedContinuation<Void, Never>] = []
         var inFlightStartCaptureCount: Int = 0
         var activeSource: AudioInputKind?
         var activeTarget: AudioTarget?
@@ -447,14 +449,43 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         state.withLock { $0.inFlightStartCaptureCount }
     }
 
+    var heldStartCaptureCount: Int {
+        state.withLock { $0.heldStartContinuations.count }
+    }
+
+    var heldPostAttachStartCaptureCount: Int {
+        state.withLock { $0.heldPostAttachContinuations.count }
+    }
+
     func setHoldStartCapture(_ predicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?) {
         state.withLock { $0.holdStartCapturePredicate = predicate }
+    }
+
+    func setHoldStartCaptureAfterAttach(_ predicate: (@Sendable (AudioInputKind, AudioTarget) -> Bool)?) {
+        state.withLock { $0.holdPostAttachPredicate = predicate }
+    }
+
+    func releaseNextHeldStartCapture() {
+        let cont: CheckedContinuation<Void, Never>? = state.withLock { s in
+            guard !s.heldStartContinuations.isEmpty else { return nil }
+            return s.heldStartContinuations.removeFirst()
+        }
+        cont?.resume()
     }
 
     func releaseAllHeldStartCaptures() {
         let conts: [CheckedContinuation<Void, Never>] = state.withLock { s in
             let all = s.heldStartContinuations
             s.heldStartContinuations.removeAll()
+            return all
+        }
+        for c in conts { c.resume() }
+    }
+
+    func releaseAllHeldPostAttachStartCaptures() {
+        let conts: [CheckedContinuation<Void, Never>] = state.withLock { s in
+            let all = s.heldPostAttachContinuations
+            s.heldPostAttachContinuations.removeAll()
             return all
         }
         for c in conts { c.resume() }
@@ -547,9 +578,9 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
                 state.withLock { $0.heldStartContinuations.append(cont) }
             }
         }
-        let outcome: Result<AudioCaptureStartResult, any Error> = state.withLock { s in
+        let (outcome, shouldHoldAfterAttach): (Result<AudioCaptureStartResult, any Error>, Bool) = state.withLock { s in
             if let err = s.startError {
-                return .failure(err)
+                return (.failure(err), false)
             }
             let result = s.startResultHandler?(source, target) ?? s.startResult
             s.startedSources.append(source)
@@ -564,7 +595,13 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
                 s.activeTarget = nil
                 s.activeHandler = nil
             }
-            return .success(result)
+            let holdAfter = result == .attached && (s.holdPostAttachPredicate?(source, target) ?? false)
+            return (.success(result), holdAfter)
+        }
+        if shouldHoldAfterAttach {
+            await withCheckedContinuation { cont in
+                state.withLock { $0.heldPostAttachContinuations.append(cont) }
+            }
         }
         return try outcome.get()
     }
