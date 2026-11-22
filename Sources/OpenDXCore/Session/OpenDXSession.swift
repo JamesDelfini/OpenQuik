@@ -361,7 +361,9 @@ public final class OpenDXSession {
     }
 
     public func setBrightness(_ brightness: Int) {
-        settings.brightness = max(0, min(100, brightness))
+        let clamped = max(0, min(100, brightness))
+        guard settings.brightness != clamped else { return }
+        settings.brightness = clamped
         scheduleSettingsSave()
     }
 

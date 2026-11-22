@@ -6,6 +6,12 @@ struct MenuBarPopoverView: View {
     let onOpenMainWindow: () -> Void
     let onQuit: () -> Void
 
+    private let pillGridColumns = [
+        GridItem(.flexible(), spacing: 6),
+        GridItem(.flexible(), spacing: 6),
+        GridItem(.flexible(), spacing: 6)
+    ]
+
     private var brightnessBinding: Binding<Double> {
         Binding(
             get: { Double(session.settings.clampedBrightness) },
@@ -80,7 +86,7 @@ struct MenuBarPopoverView: View {
                     .controlSize(.small)
             }
 
-            // Brightness Slider
+            // Brightness Slider (flat, tick-free track; snaps to integer 0...100 via binding)
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Label("Brightness", systemImage: "sun.max.fill")
@@ -91,7 +97,7 @@ struct MenuBarPopoverView: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                Slider(value: brightnessBinding, in: 0...100, step: 1)
+                Slider(value: brightnessBinding, in: 0...100)
                     .controlSize(.small)
             }
 
@@ -103,30 +109,14 @@ struct MenuBarPopoverView: View {
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
 
-                LazyVGrid(
-                    columns: [
-                        GridItem(.flexible(), spacing: 6),
-                        GridItem(.flexible(), spacing: 6),
-                        GridItem(.flexible(), spacing: 6)
-                    ],
-                    spacing: 6
-                ) {
+                LazyVGrid(columns: pillGridColumns, spacing: 6) {
                     ForEach(LightingMode.quickSwitchModes) { mode in
-                        let isActive = session.settings.mode == mode
-                        Button {
+                        compactPillButton(
+                            title: mode.shortName,
+                            isActive: session.settings.mode == mode
+                        ) {
                             session.setMode(mode)
-                        } label: {
-                            Text(mode.shortName)
-                                .font(.caption.weight(isActive ? .semibold : .medium))
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .background(
-                                    isActive ? Color.accentColor.opacity(0.85) : Color.white.opacity(0.08),
-                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                )
-                                .foregroundStyle(.white)
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -163,7 +153,7 @@ struct MenuBarPopoverView: View {
             }
         }
         .padding(14)
-        .frame(width: 288)
+        .frame(width: 310)
         .background(Color(red: 0.10, green: 0.11, blue: 0.14))
         .preferredColorScheme(.dark)
     }
@@ -172,41 +162,143 @@ struct MenuBarPopoverView: View {
         session.settings.mode == .music || session.isMusicSyncActive
     }
 
+    private var showMusicTuningControls: Bool {
+        session.settings.mode == .music && session.settings.musicSrc.isAppRendered
+    }
+
     private var showScreenQuickControl: Bool {
         session.settings.mode == .screen || session.isScreenCaptureRunning
     }
 
     private var musicQuickControl: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                Task {
-                    if session.isMusicSyncActive {
-                        await session.stopMusicSync()
-                    } else {
-                        await session.startMusicSync(userInitiated: true)
-                    }
-                }
-            } label: {
-                Label(
-                    session.isMusicSyncActive ? "Stop Music Sync" : "Start Music Sync",
-                    systemImage: session.isMusicSyncActive ? "stop.fill" : "play.fill"
-                )
-                .frame(maxWidth: .infinity)
+        VStack(alignment: .leading, spacing: 10) {
+            if showMusicTuningControls {
+                musicStyleGrid
+                musicDimmingPresetGrid
             }
-            .buttonStyle(.borderedProminent)
-            .tint(session.isMusicSyncActive ? .red : .accentColor)
-            .controlSize(.small)
 
-            switch session.musicSyncStatus {
-            case let .permissionDenied(_, message), let .unavailable(message):
-                Text(message)
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-                    .fixedSize(horizontal: false, vertical: true)
-            case .stopped, .listening, .controllerMicActive:
-                EmptyView()
+            VStack(alignment: .leading, spacing: 6) {
+                Button {
+                    Task {
+                        if session.isMusicSyncActive {
+                            await session.stopMusicSync()
+                        } else {
+                            await session.startMusicSync(userInitiated: true)
+                        }
+                    }
+                } label: {
+                    Label(
+                        session.isMusicSyncActive ? "Stop Music Sync" : "Start Music Sync",
+                        systemImage: session.isMusicSyncActive ? "stop.fill" : "play.fill"
+                    )
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(session.isMusicSyncActive ? .red : .accentColor)
+                .controlSize(.small)
+
+                musicStatusText
             }
         }
+    }
+
+    private var musicStyleGrid: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Visualization Style")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+
+            LazyVGrid(columns: pillGridColumns, spacing: 6) {
+                ForEach(MusicStyle.allCases) { style in
+                    compactPillButton(
+                        title: style.displayName,
+                        isActive: session.settings.music == style
+                    ) {
+                        session.setMusicStyle(style)
+                    }
+                }
+            }
+        }
+    }
+
+    private var musicDimmingPresetGrid: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text("Dimming & Dynamics")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if session.musicDimmingCompareClassic {
+                    Text("Comparing Classic")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.orange)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.16), in: Capsule())
+                } else if session.settings.musicDimming.preset == .custom {
+                    Text(MusicDimmingPreset.custom.displayName)
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.white.opacity(0.10), in: Capsule())
+                }
+            }
+
+            LazyVGrid(columns: pillGridColumns, spacing: 6) {
+                ForEach(MusicDimmingPreset.selectablePresets) { preset in
+                    let isSelected = !session.musicDimmingCompareClassic
+                        && session.settings.musicDimming.preset == preset
+                    compactPillButton(
+                        title: preset.displayName,
+                        isActive: isSelected
+                    ) {
+                        session.setMusicDimmingPreset(preset)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var musicStatusText: some View {
+        switch session.musicSyncStatus {
+        case let .permissionDenied(_, message), let .unavailable(message):
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        case .stopped:
+            EmptyView()
+        default:
+            Text(session.musicSyncStatus.badgeText)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    private func compactPillButton(
+        title: String,
+        isActive: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption.weight(isActive ? .semibold : .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(maxWidth: .infinity)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 6)
+                .background(
+                    isActive ? Color.accentColor.opacity(0.85) : Color.white.opacity(0.08),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+                .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
     }
 
     private var screenQuickControl: some View {
