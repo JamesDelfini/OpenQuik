@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v1.0.0)"
+        description: "Existing git tag to build and publish (e.g. v1.1.0)"
         required: true
-        default: "v1.0.0"
+        default: "v1.1.0"
         type: string
 
 permissions:
@@ -51,9 +51,9 @@ jobs:
           ### Highlights
           - **Native USB-HID & USB-Serial:** Direct IOKit HID (with exclusive seize + shared fallback diagnostics) and POSIX serial transports, auto-connect, hot-plug recovery, multi-device switcher, and automatic `RB 0x82` hardware detection (`SC` fast frames & legacy `RB 0x86` fallback).
           - **Static Color, Gradients & 17 Software Effects:** 11 preset swatches, custom picker, animated 2/3-stop gradients, and all 17 OpenDX lighting effects.
-          - **Music Sync + Dimming & Live DSP Telemetry:** Zero-driver macOS system audio via **Core Audio Process Tap** (`macOS 14.2+`), Mac mic, controller onboard mic, and experimental `0x98` computer-rhythm; 5 visualizer styles (`Spectrum`, `Bass pulse`, `VU meter`, `Beat flash`, `Energy flow`); persisted **Dimming & Dynamics** presets (`Classic`, `Balanced`, `Deep Contrast`, `Ambient Glow`, `Fixed Ref`), unified `0–100%` Dimming slider, live Compare Classic A/B toggle, live audio/wire meters, and 7 fine-grained DSP & physical-strip LED gamma knobs.
+          - **Music Sync, Per-App Audio Target & Dimming Engine:** Zero-driver macOS system audio via **Core Audio Process Tap** (`macOS 14.2+`) with **Audio Target** selection (`All Mac Audio` or a single app via a searchable popover with persisted Favorites ★, live hot-swap, and armed `Waiting for <App>…` auto-attach across app launches/restarts), Mac mic, controller onboard mic, and experimental `0x98` computer-rhythm; 5 visualizer styles (`Spectrum`, `Bass pulse`, `VU meter`, `Beat flash`, `Energy flow`); persisted **Dimming & Dynamics** presets (`Classic`, `Balanced`, `Deep Contrast`, `Ambient Glow`, `Fixed Ref`), unified `0–100%` Dimming slider, live Compare Classic A/B toggle, opt-in **Live Music Telemetry**, and 7 fine-grained DSP & physical-strip LED gamma knobs.
           - **Screen Sync (Ambilight):** Native `ScreenCaptureKit` capture with multi-display picker, configurable perimeter LED layout, smoothing, saturation boost, edge depth, and dark-scene black cut.
-          - **Hardware Onboard Modes & macOS Lifecycle:** Direct `RB 0x85` onboard effects with synced master power (`0x97`/`0x85`), menu-bar resident popover + full desktop window, Launch at Login (`SMAppService`), sleep/wake auto-off & restore, turn-off on quit, App Nap prevention, and live Debug Log with one-click Copy.
+          - **Hardware Onboard Modes & macOS Menu Bar Lifecycle:** Direct `RB 0x85` onboard effects with synced master power (`0x97`/`0x85`), menu-bar resident popover (with flat continuous Brightness slider, quick mode switcher, in-popover **Visualization Style** & **Dimming & Dynamics** preset pill grids, and live Music/Screen Sync controls) + full desktop window, Launch at Login (`SMAppService`), sleep/wake auto-off & restore, turn-off on quit, App Nap prevention, and live Debug Log with one-click Copy.
 
           ### Requirements & Installation
           - **macOS 14.2 (Sonoma) or later** (Apple Silicon build attached; Intel Macs can build from source via `./scripts/build-app.sh`).

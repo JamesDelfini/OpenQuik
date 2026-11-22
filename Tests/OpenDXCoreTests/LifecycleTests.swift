@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 @testable import OpenDXCore
 
@@ -833,5 +834,362 @@ struct LifecycleTests {
             frame.count >= 5 && frame[0] == 0x52 && frame[1] == 0x42 && frame[4] == 0x85
         }
         #expect(sentAny0x85AfterTurnOff == false)
+    }
+
+    // MARK: - Slice 7: Per-App Audio Target Sleep/Wake, Termination & Launch Auto-Resume
+
+    @Test("Sleep disarms Waiting for <App>… cleanly, wake preserves targeted app without unsolicited prompts, and termination disarms cleanly")
+    func sleepWakeAndTerminationPreservePerAppAudioTargetAndDisarmWaitingCleanly() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+
+        // Case A: Waiting for Spotify… with confirmed permission -> sleep disarms & ignores target changes -> wake re-arms or attaches
+        let spotifyReady = OSAllocatedUnfairLock(initialState: false)
+        let initGranted = AppSettings(
+            mode: .music,
+            musicSrc: .pc,
+            musicAudioTarget: spotify,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            autoOffOnSleep: true,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true
+        )
+        let hA = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(initGranted)
+        )
+        hA.audio.setStartResultHandler { _, target in
+            target == spotify && spotifyReady.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let sA = hA.makeSession()
+        _ = await sA.startLifecycle()
+        #expect(sA.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(sA.isMusicSyncActive == true)
+        #expect(sA.isMusicCaptureRunning == false)
+
+        // Sleep disarms wait state, survives duplicate sleep, and ignores target arrival while asleep
+        hA.transport.clearSent()
+        hA.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sA.isSystemAsleep && sA.musicSyncStatus == .stopped && !hA.transport.sentSerialFrames.isEmpty }
+        hA.lifecycle.emit(.systemWillSleep)
+        for _ in 0..<20 { await Task.yield() }
+
+        #expect(sA.musicSyncStatus == .stopped)
+        #expect(sA.isMusicSyncActive == false)
+        let startsWhileAsleep = hA.audio.startedCaptures.count
+        hA.audio.emitTargetListChanged([spotifyPlaying])
+        for _ in 0..<20 { await Task.yield() }
+        #expect(hA.audio.startedCaptures.count == startsWhileAsleep)
+        #expect(sA.musicSyncStatus == .stopped)
+
+        // Wake while Spotify is still offline -> preserves Spotify target & re-arms Waiting for Spotify…
+        hA.lifecycle.emit(.systemDidWake)
+        await Self.settle { !sA.isSystemAsleep && sA.musicSyncStatus == .waitingForTarget(.pc, spotify) }
+        #expect(sA.settings.musicAudioTarget == spotify)
+        #expect(sA.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(sA.isMusicCaptureRunning == false)
+
+        // Second sleep, Spotify becomes ready while asleep -> wake attaches directly to Spotify!
+        hA.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sA.isSystemAsleep && sA.musicSyncStatus == .stopped }
+        spotifyReady.withLock { $0 = true }
+        hA.lifecycle.emit(.systemDidWake)
+        await Self.settle { !sA.isSystemAsleep && sA.musicSyncStatus == .listening(.pc, spotify) }
+        #expect(sA.isMusicCaptureRunning == true)
+        #expect(hA.audio.activeTarget == spotify)
+
+        // Case B: Listening on Spotify -> sleep -> Spotify quits during sleep -> wake preserves Spotify & enters Waiting
+        hA.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sA.isSystemAsleep && !sA.isMusicCaptureRunning }
+        spotifyReady.withLock { $0 = false }
+        hA.lifecycle.emit(.systemDidWake)
+        await Self.settle { !sA.isSystemAsleep && sA.musicSyncStatus == .waitingForTarget(.pc, spotify) }
+        #expect(sA.settings.musicAudioTarget == spotify)
+        #expect(sA.isMusicCaptureRunning == false)
+
+        // Case C: Waiting for Spotify… with UNCONFIRMED permission -> sleep disarms -> wake MUST NOT call startCapture (no TCC prompt!)
+        let hC = TestHarness(devices: [Self.sampleSerialDevice])
+        hC.audio.setStartResult(.waitingForTarget)
+        let sC = hC.makeSession()
+        _ = await sC.startLifecycle()
+        sC.setMusicSource(.pc)
+        await sC.selectAudioTarget(spotify)
+        await sC.startMusicSync(userInitiated: true)
+        #expect(sC.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(sC.settings.hasConfirmedSystemAudioPermission == false)
+
+        hC.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sC.isSystemAsleep && sC.musicSyncStatus == .stopped }
+        let startsBeforeUnconfirmedWake = hC.audio.startedCaptures.count
+
+        hC.lifecycle.emit(.systemDidWake)
+        await Self.settle { !sC.isSystemAsleep && sC.musicSyncStatus != .stopped }
+        #expect(hC.audio.startedCaptures.count == startsBeforeUnconfirmedWake)
+        #expect(sC.settings.musicAudioTarget == spotify)
+        #expect(sC.isMusicCaptureRunning == false)
+        if case let .permissionDenied(kind, _) = sC.musicSyncStatus {
+            #expect(kind == .systemAudio)
+        } else {
+            Issue.record("Expected systemAudio permissionDenied on unconfirmed wake auto-resume, got \(sC.musicSyncStatus)")
+        }
+
+        // Case D: Waiting for Spotify… in pcdevice -> sleep disarms -> wake restores pcdevice wait or attaches
+        let devReady = OSAllocatedUnfairLock(initialState: false)
+        let initPCDev = AppSettings(
+            mode: .music,
+            musicSrc: .pcdevice,
+            musicAudioTarget: spotify,
+            devMusicIdx: 5,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            autoOffOnSleep: true,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true
+        )
+        let hD = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(initPCDev)
+        )
+        hD.audio.setStartResultHandler { _, target in
+            target == spotify && devReady.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let sD = hD.makeSession()
+        _ = await sD.startLifecycle()
+        #expect(sD.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+
+        hD.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sD.isSystemAsleep && sD.musicSyncStatus == .stopped }
+        devReady.withLock { $0 = true }
+        hD.transport.clearSent()
+        hD.lifecycle.emit(.systemDidWake)
+        await Self.settle { !sD.isSystemAsleep && sD.musicSyncStatus == .listening(.pcdevice, spotify) }
+        #expect(sD.settings.mode == .hardware)
+        #expect(sD.settings.hardwareMusicSyncActive == true)
+        #expect(hD.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 5 })
+
+        // Case E: prepareForTermination while Waiting for Spotify… disarms cleanly and preserves persisted target
+        let hE = TestHarness(devices: [Self.sampleSerialDevice])
+        hE.audio.setStartResult(.waitingForTarget)
+        let sE = hE.makeSession()
+        _ = await sE.startLifecycle()
+        sE.setMusicSource(.pc)
+        await sE.selectAudioTarget(spotify)
+        await sE.startMusicSync(userInitiated: true)
+        #expect(sE.musicSyncStatus == .waitingForTarget(.pc, spotify))
+
+        let stopsBeforeTerm = hE.audio.stopCount
+        await sE.prepareForTermination()
+        #expect(sE.musicSyncStatus == .stopped)
+        #expect(sE.isMusicSyncActive == false)
+        #expect(hE.audio.stopCount > stopsBeforeTerm)
+
+        let persistedData = try #require(hE.store.storedData)
+        let reloaded = try JSONDecoder().decode(AppSettings.self, from: persistedData)
+        #expect(reloaded.musicAudioTarget == spotify)
+        #expect(reloaded.mode == .music)
+    }
+
+    @Test("Launch auto-resume preserves persisted per-app Audio Target across pc and pcdevice and never triggers unsolicited OS permission prompts")
+    func launchAutoResumePreservesPerAppAudioTargetAndNeverPromptsWithoutConfirmedPermission() async throws {
+        let spotify = AudioTarget.application(bundleIdentifier: "com.spotify.client", displayName: "Spotify")
+        let spotifyPlaying = AudioTargetApplication(bundleIdentifier: "com.spotify.client", displayName: "Spotify", isPlayingAudio: true)
+
+        // 1. Confirmed permission + offline Spotify (.pc) -> enters Waiting for Spotify… with dark LEDs, then auto-attaches on launch
+        let ready1 = OSAllocatedUnfairLock(initialState: false)
+        let settings1 = AppSettings(
+            mode: .music,
+            musicSrc: .pc,
+            musicAudioTarget: spotify,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true
+        )
+        let h1 = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(settings1)
+        )
+        h1.audio.setStartResultHandler { _, target in
+            target == spotify && ready1.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let s1 = h1.makeSession()
+        _ = await s1.startLifecycle()
+
+        #expect(s1.settings.musicAudioTarget == spotify)
+        #expect(s1.musicSyncStatus == .waitingForTarget(.pc, spotify))
+        #expect(s1.isMusicCaptureRunning == false)
+        #expect(h1.audio.startedCaptures == [FakeAudioCapture.StartCall(source: .systemAudio, target: spotify)])
+        #expect(h1.audio.authorizationRequests.isEmpty)
+
+        await s1.renderTick()
+        #expect(s1.previewColors == Array(repeating: LEDColor.black, count: 4))
+
+        ready1.withLock { $0 = true }
+        h1.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { s1.musicSyncStatus == .listening(.pc, spotify) }
+        #expect(s1.isMusicCaptureRunning == true)
+
+        // 2. Unconfirmed permission + persisted Spotify (.pc) -> NEVER calls startCapture (zero unsolicited TCC prompt)
+        let settings2 = AppSettings(
+            mode: .music,
+            musicSrc: .pc,
+            musicAudioTarget: spotify,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: false
+        )
+        let h2 = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(settings2)
+        )
+        let s2 = h2.makeSession()
+        _ = await s2.startLifecycle()
+
+        #expect(s2.settings.musicAudioTarget == spotify)
+        #expect(h2.audio.startedCaptures.isEmpty)
+        #expect(h2.audio.authorizationRequests.isEmpty)
+        #expect(s2.isMusicSyncActive == false)
+        if case let .permissionDenied(kind, _) = s2.musicSyncStatus {
+            #expect(kind == .systemAudio)
+        } else {
+            Issue.record("Expected systemAudio permissionDenied on unconfirmed launch auto-resume, got \(s2.musicSyncStatus)")
+        }
+
+        // 3. Confirmed permission + offline Spotify (.pcdevice persisted from active hardware session) -> waits dark, auto-attaches with 0x85
+        let ready3 = OSAllocatedUnfairLock(initialState: false)
+        let settings3 = AppSettings(
+            mode: .hardware,
+            musicSrc: .pcdevice,
+            musicAudioTarget: spotify,
+            devMusicIdx: 8,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true,
+            hardwareMusicSyncActive: true
+        )
+        let h3 = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(settings3)
+        )
+        h3.audio.setStartResultHandler { _, target in
+            target == spotify && ready3.withLock { $0 } ? .attached : .waitingForTarget
+        }
+        let s3 = h3.makeSession()
+        _ = await s3.startLifecycle()
+
+        #expect(s3.musicSyncStatus == .waitingForTarget(.pcdevice, spotify))
+        #expect(s3.isMusicCaptureRunning == false)
+        #expect(s3.settings.mode == .music)
+        #expect(!h3.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+        #expect(!h3.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x98 })
+
+        ready3.withLock { $0 = true }
+        h3.audio.emitTargetListChanged([spotifyPlaying])
+        await Self.settle { s3.musicSyncStatus == .listening(.pcdevice, spotify) }
+        #expect(s3.isMusicCaptureRunning == true)
+        #expect(s3.settings.mode == .hardware)
+        #expect(h3.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 8 })
+    }
+
+    @Test("pcdevice wake auto-resume and delayed USB reconnect preserve master power-off without emitting RB 0x85 until powered on")
+    func pcDeviceWakeAutoResumeAndReconnectRespectMasterPowerOff() async throws {
+        // Case A: Active pcdevice -> master power OFF -> sleep + USB drop -> wake & reconnect -> NO 0x85 until power ON
+        let initSettings = AppSettings(
+            mode: .hardware,
+            musicSrc: .pcdevice,
+            devMusicIdx: 6,
+            ledCount: 4,
+            transport: .sc,
+            connType: .serial,
+            power: true,
+            autoOffOnSleep: true,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true,
+            hardwareMusicSyncActive: true
+        )
+        let hA = TestHarness(
+            devices: [Self.sampleSerialDevice],
+            initialSettingsData: try JSONEncoder().encode(initSettings)
+        )
+        let sA = hA.makeSession()
+        _ = await sA.startLifecycle()
+        #expect(sA.isMusicCaptureRunning == true)
+        #expect(sA.settings.mode == .hardware)
+
+        // Turn master power OFF (sends 0x97)
+        hA.transport.clearSent()
+        sA.setPower(false)
+        await Self.settle { hA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x97 } }
+
+        // Sleep + USB drop during sleep
+        hA.lifecycle.emit(.screensDidSleep)
+        await Self.settle { sA.isSystemAsleep && !sA.isMusicCaptureRunning }
+        hA.transport.emit(.disconnected(deviceID: Self.sampleSerialDevice.id, errorDescription: "USB suspended"))
+        await Self.settle { sA.connectionState == .disconnected }
+
+        // Wake & reconnect -> must NOT emit RB 0x85 while power == false
+        hA.transport.clearSent()
+        hA.lifecycle.emit(.systemDidWake)
+        await Self.settle {
+            !sA.isSystemAsleep
+                && sA.connectionState == .connected(Self.sampleSerialDevice)
+                && sA.isMusicCaptureRunning
+        }
+        for _ in 0..<25 { await Task.yield() }
+
+        #expect(sA.settings.power == false)
+        #expect(sA.settings.mode == .hardware)
+        #expect(sA.settings.hardwareMusicSyncActive == true)
+        #expect(!hA.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        // Turning power ON restores RB 0x85 [3, 6]
+        sA.setPower(true)
+        await Self.settle {
+            hA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 }
+        }
+        #expect(hA.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 6 })
+
+        // Case B: Launch with pcdevice & power == false while disconnected -> controller later attaches -> NO 0x85 until power ON
+        let offlinePowerOffSettings = AppSettings(
+            mode: .hardware,
+            musicSrc: .pcdevice,
+            devMusicIdx: 7,
+            connType: .serial,
+            power: false,
+            hasLaunchedBefore: true,
+            hasConfirmedSystemAudioPermission: true,
+            hardwareMusicSyncActive: true
+        )
+        let hB = TestHarness(
+            devices: [],
+            initialSettingsData: try JSONEncoder().encode(offlinePowerOffSettings)
+        )
+        let sB = hB.makeSession()
+        _ = await sB.startLifecycle()
+        #expect(sB.isMusicCaptureRunning == true)
+        #expect(sB.connectionState == .disconnected)
+
+        hB.transport.emit(.devicesChanged([Self.sampleSerialDevice]))
+        await Self.settle(maxYields: 400) {
+            sB.connectionState == .connected(Self.sampleSerialDevice)
+                && sB.autoConnectTask == nil
+                && !sB.isStreamingPaused
+        }
+        for _ in 0..<25 { await Task.yield() }
+
+        #expect(sB.connectionState == .connected(Self.sampleSerialDevice))
+        #expect(sB.settings.power == false)
+        #expect(!hB.transport.sentSerialFrames.contains { $0.count >= 5 && $0[4] == 0x85 })
+
+        sB.setPower(true)
+        await Self.settle {
+            hB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 7 }
+        }
+        #expect(hB.transport.sentSerialFrames.contains { $0.count == 8 && $0[4] == 0x85 && $0[5] == 3 && $0[6] == 7 })
     }
 }

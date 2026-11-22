@@ -17,7 +17,8 @@ public enum AudioCaptureError: Error, LocalizedError, Equatable, Sendable {
 
 public enum MusicSyncStatus: Equatable, Sendable {
     case stopped
-    case listening(MusicSource)
+    case listening(MusicSource, AudioTarget = .allSystemAudio)
+    case waitingForTarget(MusicSource, AudioTarget)
     case controllerMicActive(effectIndex: Int)
     case permissionDenied(AudioInputKind, String)
     case unavailable(String)
@@ -27,9 +28,14 @@ public enum MusicSyncStatus: Equatable, Sendable {
         return false
     }
 
+    public var isWaitingForTarget: Bool {
+        if case .waitingForTarget = self { return true }
+        return false
+    }
+
     public var isActive: Bool {
         switch self {
-        case .listening, .controllerMicActive:
+        case .listening, .waitingForTarget, .controllerMicActive:
             return true
         case .stopped, .permissionDenied, .unavailable:
             return false
@@ -40,17 +46,19 @@ public enum MusicSyncStatus: Equatable, Sendable {
         switch self {
         case .stopped:
             return "Stopped"
-        case let .listening(source):
+        case let .listening(source, target):
             switch source {
             case .pc:
-                return "Listening · Mac audio"
+                return "Listening · \(target.displayName)"
             case .mic:
                 return "Listening · Mac mic"
             case .pcdevice:
-                return "Streaming · 0x98 loudness"
+                return "Streaming · 0x98 (\(target.displayName))"
             case .device:
                 return "Controller mic active"
             }
+        case let .waitingForTarget(_, target):
+            return "Waiting for \(target.displayName)…"
         case let .controllerMicActive(effectIndex):
             return "Controller mic · Effect #\(effectIndex)"
         case .permissionDenied:
@@ -77,9 +85,245 @@ public struct MusicCompatibilityHint: Equatable, Sendable {
     }
 }
 
+internal enum MusicCaptureAttachMode {
+    case explicitStart
+    case attachFromWait
+    case liveHotSwap
+}
+
 extension OpenDXSession {
+    internal func configureAudioTargets() {
+        environment.audioCapture.setTargetListChangeHandler { [weak self] targets in
+            Task { @MainActor [weak self] in
+                await self?.handleAudioTargetListChanged(targets)
+            }
+        }
+        environment.audioCapture.setTargetProcessChangeHandler { [weak self] bundleIdentifier in
+            Task { @MainActor [weak self] in
+                await self?.handleActiveTargetProcessesChanged(bundleIdentifier: bundleIdentifier)
+            }
+        }
+        refreshAudioTargets()
+    }
+
+    public func refreshAudioTargets() {
+        let targets = environment.audioCapture.listAudioTargets()
+        applyAudioTargetListUpdate(targets)
+        if case let .waitingForTarget(_, target) = musicSyncStatus,
+           let bundleID = target.bundleIdentifier,
+           availableAudioTargets.contains(where: { $0.bundleIdentifier == bundleID }) {
+            Task { @MainActor [weak self] in
+                await self?.reconcileWaitingAudioTargetIfNeeded()
+            }
+        }
+    }
+
+    internal func handleAudioTargetListChanged(_ rawTargets: [AudioTargetApplication]) async {
+        applyAudioTargetListUpdate(rawTargets)
+
+        switch musicSyncStatus {
+        case .waitingForTarget:
+            await reconcileWaitingAudioTargetIfNeeded()
+        case let .listening(source, target):
+            guard source.usesSystemAudio,
+                  let bundleID = target.bundleIdentifier,
+                  !availableAudioTargets.contains(where: { $0.bundleIdentifier == bundleID }) else {
+                return
+            }
+            await reattachOrWaitForActiveTarget(bundleIdentifier: bundleID)
+        case .stopped, .controllerMicActive, .permissionDenied, .unavailable:
+            break
+        }
+    }
+
+    internal func handleActiveTargetProcessesChanged(bundleIdentifier: String) async {
+        guard !isSystemAsleep, !isTerminating else { return }
+        switch musicSyncStatus {
+        case let .listening(source, target):
+            guard source.usesSystemAudio,
+                  target.bundleIdentifier == bundleIdentifier else {
+                return
+            }
+            await reattachOrWaitForActiveTarget(bundleIdentifier: bundleIdentifier)
+        case let .waitingForTarget(source, target):
+            guard source.usesSystemAudio,
+                  target.bundleIdentifier == bundleIdentifier else {
+                return
+            }
+            await reconcileWaitingAudioTargetIfNeeded()
+        case .stopped, .controllerMicActive, .permissionDenied, .unavailable:
+            break
+        }
+    }
+
+    internal func reattachOrWaitForActiveTarget(bundleIdentifier: String) async {
+        guard !isSystemAsleep, !isTerminating else { return }
+        guard case let .listening(activeSource, activeTarget) = musicSyncStatus,
+              activeSource.usesSystemAudio,
+              settings.musicSrc == activeSource,
+              activeTarget.bundleIdentifier == bundleIdentifier,
+              settings.musicAudioTarget.bundleIdentifier == bundleIdentifier else {
+            return
+        }
+
+        guard let generation = await beginNewMusicCaptureGeneration() else { return }
+
+        await startAudioCaptureMusicSync(
+            source: activeSource,
+            inputKind: .systemAudio,
+            userInitiated: false,
+            generation: generation,
+            attachMode: .liveHotSwap
+        )
+    }
+
+    private func applyAudioTargetListUpdate(_ rawTargets: [AudioTargetApplication]) {
+        let normalized = Self.normalizeAudioTargetList(rawTargets)
+        if availableAudioTargets != normalized {
+            availableAudioTargets = normalized
+        }
+
+        if case let .application(bundleID, oldName) = settings.musicAudioTarget,
+           let running = normalized.first(where: { $0.bundleIdentifier == bundleID }),
+           running.displayName != oldName {
+            let updatedTarget = running.asAudioTarget
+            settings.musicAudioTarget = updatedTarget
+            if case let .listening(source, activeTarget) = musicSyncStatus,
+               activeTarget.bundleIdentifier == bundleID {
+                musicSyncStatus = .listening(source, updatedTarget)
+            } else if case let .waitingForTarget(source, activeTarget) = musicSyncStatus,
+                      activeTarget.bundleIdentifier == bundleID {
+                musicSyncStatus = .waitingForTarget(source, updatedTarget)
+            }
+            scheduleSettingsSave()
+        }
+
+        refreshFavoriteAudioTargetDisplayNames(from: normalized)
+    }
+
+    private func activeWaitingSourceForReconcile() -> MusicSource? {
+        guard !isSystemAsleep, !isTerminating,
+              case let .waitingForTarget(source, target) = musicSyncStatus,
+              source.usesSystemAudio,
+              settings.musicSrc == source,
+              let bundleID = target.bundleIdentifier,
+              settings.musicAudioTarget.bundleIdentifier == bundleID,
+              availableAudioTargets.contains(where: { $0.bundleIdentifier == bundleID }) else {
+            return nil
+        }
+        return source
+    }
+
+    internal func reconcileWaitingAudioTargetIfNeeded() async {
+        guard activeWaitingSourceForReconcile() != nil else { return }
+
+        if let inFlightGeneration = activeAudioTargetReconcileGeneration,
+           inFlightGeneration == musicCaptureGeneration {
+            pendingAudioTargetReconcile = true
+            return
+        }
+
+        while true {
+            pendingAudioTargetReconcile = false
+            guard let activeSource = activeWaitingSourceForReconcile() else { return }
+
+            musicCaptureGeneration &+= 1
+            let generation = musicCaptureGeneration
+            desiredMusicCaptureGeneration = generation
+            activeAudioTargetReconcileGeneration = generation
+            let useUserInitiated = armedMusicWaitUserInitiated
+
+            await startAudioCaptureMusicSync(
+                source: activeSource,
+                inputKind: .systemAudio,
+                userInitiated: useUserInitiated,
+                generation: generation,
+                attachMode: .attachFromWait
+            )
+
+            if activeAudioTargetReconcileGeneration == generation {
+                activeAudioTargetReconcileGeneration = nil
+            }
+
+            guard musicCaptureGeneration == generation,
+                  pendingAudioTargetReconcile,
+                  musicSyncStatus.isWaitingForTarget else {
+                return
+            }
+        }
+    }
+
+    public var playingAudioTargets: [AudioTargetApplication] {
+        availableAudioTargets.filter(\.isPlayingAudio)
+    }
+
+    public var otherRunningAudioTargets: [AudioTargetApplication] {
+        availableAudioTargets.filter { !$0.isPlayingAudio }
+    }
+
+    public var isSelectedAudioTargetRunning: Bool {
+        switch settings.musicAudioTarget {
+        case .allSystemAudio:
+            return true
+        case let .application(bundleID, _):
+            return availableAudioTargets.contains { $0.bundleIdentifier == bundleID }
+        }
+    }
+
+    public var isSelectedAudioTargetPlaying: Bool {
+        switch settings.musicAudioTarget {
+        case .allSystemAudio:
+            return false
+        case let .application(bundleID, _):
+            return availableAudioTargets.contains { $0.bundleIdentifier == bundleID && $0.isPlayingAudio }
+        }
+    }
+
+    public var selectedAudioTargetLabel: String {
+        switch settings.musicAudioTarget {
+        case .allSystemAudio:
+            return AudioTarget.allSystemAudio.displayName
+        case let .application(bundleID, displayName):
+            if let running = availableAudioTargets.first(where: { $0.bundleIdentifier == bundleID }) {
+                return running.displayName
+            }
+            return "\(displayName) (Not running)"
+        }
+    }
+
+    private static func normalizeAudioTargetList(_ rawTargets: [AudioTargetApplication]) -> [AudioTargetApplication] {
+        let selfBundleID = AppBranding.bundleIdentifier.lowercased()
+        var byBundleID: [String: AudioTargetApplication] = [:]
+
+        for app in rawTargets {
+            let bundleID = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bundleID.isEmpty, bundleID.lowercased() != selfBundleID else { continue }
+            let trimmedName = app.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let displayName = trimmedName.isEmpty ? bundleID : trimmedName
+
+            if let existing = byBundleID[bundleID] {
+                let mergedName = existing.displayName == existing.bundleIdentifier && displayName != bundleID
+                    ? displayName
+                    : existing.displayName
+                byBundleID[bundleID] = AudioTargetApplication(
+                    bundleIdentifier: bundleID,
+                    displayName: mergedName,
+                    isPlayingAudio: existing.isPlayingAudio || app.isPlayingAudio
+                )
+            } else {
+                byBundleID[bundleID] = AudioTargetApplication(
+                    bundleIdentifier: bundleID,
+                    displayName: displayName,
+                    isPlayingAudio: app.isPlayingAudio
+                )
+            }
+        }
+
+        return AudioTargetApplication.sortedForDisplay(byBundleID.values)
+    }
+
     public var isMusicSyncActive: Bool {
-        isMusicCaptureRunning || musicSyncStatus.isControllerMicActive
+        isMusicCaptureRunning || musicSyncStatus.isWaitingForTarget || musicSyncStatus.isControllerMicActive
     }
 
     public var pcDeviceCompatibilityHint: MusicCompatibilityHint {
@@ -123,8 +367,41 @@ extension OpenDXSession {
     }
 
     public func setMusicSource(_ source: MusicSource) {
+        if case let .waitingForTarget(waitingSource, _) = musicSyncStatus,
+           waitingSource != source {
+            disarmWaitingMusicSyncIfNeeded()
+        }
         settings.musicSrc = source
         scheduleSettingsSave()
+    }
+
+    private func beginNewMusicCaptureGeneration(desiresCapture: Bool = true) async -> UInt64? {
+        musicCaptureGeneration &+= 1
+        let generation = musicCaptureGeneration
+        desiredMusicCaptureGeneration = desiresCapture ? generation : nil
+        activeAudioTargetReconcileGeneration = nil
+        pendingAudioTargetReconcile = false
+
+        await environment.audioCapture.stopCapture()
+        guard musicCaptureGeneration == generation else { return nil }
+        isMusicCaptureRunning = false
+        return generation
+    }
+
+    private func resetMusicCaptureStateToStopped() {
+        musicCaptureGeneration &+= 1
+        desiredMusicCaptureGeneration = nil
+        armedMusicWaitUserInitiated = false
+        activeAudioTargetReconcileGeneration = nil
+        pendingAudioTargetReconcile = false
+        isMusicCaptureRunning = false
+        musicSyncStatus = .stopped
+        renderKernel.resetMusicStopped()
+    }
+
+    internal func disarmWaitingMusicSyncIfNeeded() {
+        guard musicSyncStatus.isWaitingForTarget else { return }
+        resetMusicCaptureStateToStopped()
     }
 
     public func selectMusicSource(_ source: MusicSource) async {
@@ -134,6 +411,70 @@ extension OpenDXSession {
         }
         settings.musicSrc = source
         scheduleSettingsSave()
+    }
+
+    public func selectAudioTarget(_ target: AudioTarget) async {
+        let normalized = normalizeAudioTarget(target)
+        let previousTarget = settings.musicAudioTarget
+        settings.musicAudioTarget = normalized
+        scheduleSettingsSave()
+
+        let isSystemAudioActiveOrWaiting: Bool
+        switch musicSyncStatus {
+        case let .listening(source, _), let .waitingForTarget(source, _):
+            isSystemAudioActiveOrWaiting = source.usesSystemAudio
+        case .stopped, .controllerMicActive, .permissionDenied, .unavailable:
+            isSystemAudioActiveOrWaiting = false
+        }
+
+        guard isSystemAudioActiveOrWaiting,
+              settings.musicSrc.usesSystemAudio else {
+            return
+        }
+
+        if previousTarget.bundleIdentifier == normalized.bundleIdentifier {
+            if previousTarget != normalized {
+                switch musicSyncStatus {
+                case let .listening(source, _):
+                    musicSyncStatus = .listening(source, normalized)
+                case let .waitingForTarget(source, _):
+                    musicSyncStatus = .waitingForTarget(source, normalized)
+                default:
+                    break
+                }
+            }
+            return
+        }
+
+        let attachMode: MusicCaptureAttachMode = musicSyncStatus.isWaitingForTarget ? .attachFromWait : .liveHotSwap
+        let activeSource = settings.musicSrc
+        guard let generation = await beginNewMusicCaptureGeneration() else { return }
+
+        await startAudioCaptureMusicSync(
+            source: activeSource,
+            inputKind: .systemAudio,
+            userInitiated: true,
+            generation: generation,
+            attachMode: attachMode
+        )
+    }
+
+    private func normalizeAudioTarget(_ target: AudioTarget) -> AudioTarget {
+        switch target {
+        case .allSystemAudio:
+            return .allSystemAudio
+        case let .application(bundleIdentifier, displayName):
+            let trimmedBundleID = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedBundleID.isEmpty else { return .allSystemAudio }
+            let trimmedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedName.isEmpty {
+                return .application(bundleIdentifier: trimmedBundleID, displayName: trimmedName)
+            }
+            if let running = availableAudioTargets.first(where: { $0.bundleIdentifier == trimmedBundleID }) {
+                return running.asAudioTarget
+            }
+            return .application(bundleIdentifier: trimmedBundleID, displayName: trimmedBundleID)
+        }
     }
 
     public func setMusicSensitivity(_ sensitivity: Int) {
@@ -200,6 +541,15 @@ extension OpenDXSession {
         invalidateFrameCache()
     }
 
+    public func setShowLiveMusicTelemetry(_ enabled: Bool) {
+        settings.showLiveMusicTelemetry = enabled
+        lastMusicTelemetryUpdateTime = -1
+        if !enabled, musicDimmingTelemetry != .empty {
+            musicDimmingTelemetry = .empty
+        }
+        scheduleSettingsSave()
+    }
+
     public func setControllerMusicEffectIndex(_ index: Int) async {
         let clamped = max(0, min(255, index))
         settings.devMusicIdx = clamped
@@ -222,15 +572,23 @@ extension OpenDXSession {
     }
 
     public func startMusicSync(userInitiated: Bool = true) async {
-        await environment.audioCapture.stopCapture()
-        isMusicCaptureRunning = false
+        await startMusicSync(userInitiated: userInitiated, attachMode: .explicitStart)
+    }
 
-        switch settings.musicSrc {
+    internal func startMusicSync(userInitiated: Bool, attachMode: MusicCaptureAttachMode) async {
+        let source = settings.musicSrc
+        guard let generation = await beginNewMusicCaptureGeneration(desiresCapture: source != .device) else {
+            return
+        }
+
+        switch source {
         case .pc:
             await startAudioCaptureMusicSync(
                 source: .pc,
                 inputKind: .systemAudio,
-                userInitiated: userInitiated
+                userInitiated: userInitiated,
+                generation: generation,
+                attachMode: attachMode
             )
         case .device:
             await startControllerBuiltInMicSync()
@@ -238,13 +596,17 @@ extension OpenDXSession {
             await startAudioCaptureMusicSync(
                 source: .pcdevice,
                 inputKind: .systemAudio,
-                userInitiated: userInitiated
+                userInitiated: userInitiated,
+                generation: generation,
+                attachMode: attachMode
             )
         case .mic:
             await startAudioCaptureMusicSync(
                 source: .mic,
                 inputKind: .microphone,
-                userInitiated: userInitiated
+                userInitiated: userInitiated,
+                generation: generation,
+                attachMode: attachMode
             )
         }
     }
@@ -285,10 +647,8 @@ extension OpenDXSession {
     }
 
     public func stopMusicSync() async {
+        resetMusicCaptureStateToStopped()
         await environment.audioCapture.stopCapture()
-        isMusicCaptureRunning = false
-        musicSyncStatus = .stopped
-        renderKernel.resetMusicStopped()
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
         if settings.mode == .hardware {
@@ -299,10 +659,46 @@ extension OpenDXSession {
     }
 
     internal func suspendMusicCaptureForLifecycle() async {
+        resetMusicCaptureStateToStopped()
         await environment.audioCapture.stopCapture()
+    }
+
+    private func failMusicCapturePermissionDenied(_ kind: AudioInputKind, message: String) {
+        desiredMusicCaptureGeneration = nil
+        musicSyncStatus = .permissionDenied(kind, message)
+        statusMessage = message
+    }
+
+    private func handleMusicCaptureStartFailure(
+        error: any Error,
+        source: MusicSource,
+        generation: UInt64
+    ) {
+        guard musicCaptureGeneration == generation else { return }
+        desiredMusicCaptureGeneration = nil
+        armedMusicWaitUserInitiated = false
+        pendingAudioTargetReconcile = false
         isMusicCaptureRunning = false
-        musicSyncStatus = .stopped
+        if source == .pcdevice {
+            settings.hardwareMusicSyncActive = false
+        }
         renderKernel.resetMusicStopped()
+        if let captureError = error as? AudioCaptureError {
+            switch captureError {
+            case let .permissionDenied(kind, message):
+                musicSyncStatus = .permissionDenied(kind, message)
+                statusMessage = message
+            case let .unavailable(_, message), let .hardwareFailure(_, message):
+                musicSyncStatus = .unavailable(message)
+                statusMessage = message
+            }
+        } else {
+            let message = error.localizedDescription
+            musicSyncStatus = .unavailable(message)
+            statusMessage = message
+        }
+        appendDebugLog("Music capture failed: \(error.localizedDescription)")
+        invalidateFrameCache()
     }
 
     private static let systemAudioPermissionMessage =
@@ -314,15 +710,16 @@ extension OpenDXSession {
     private func startAudioCaptureMusicSync(
         source: MusicSource,
         inputKind: AudioInputKind,
-        userInitiated: Bool
+        userInitiated: Bool,
+        generation: UInt64,
+        attachMode: MusicCaptureAttachMode
     ) async {
         switch inputKind {
         case .microphone:
             let auth = environment.audioCapture.authorizationStatus(for: .microphone)
             if !userInitiated {
                 guard auth == .authorized else {
-                    musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                    statusMessage = Self.microphonePermissionMessage
+                    failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                     return
                 }
             } else {
@@ -331,14 +728,13 @@ extension OpenDXSession {
                     break
                 case .notDetermined, .unknown:
                     let granted = await environment.audioCapture.requestAuthorization(for: .microphone)
+                    guard musicCaptureGeneration == generation else { return }
                     guard granted else {
-                        musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                        statusMessage = Self.microphonePermissionMessage
+                        failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                         return
                     }
                 case .denied, .restricted:
-                    musicSyncStatus = .permissionDenied(.microphone, Self.microphonePermissionMessage)
-                    statusMessage = Self.microphonePermissionMessage
+                    failMusicCapturePermissionDenied(.microphone, message: Self.microphonePermissionMessage)
                     return
                 }
             }
@@ -346,62 +742,122 @@ extension OpenDXSession {
         case .systemAudio:
             let auth = environment.audioCapture.authorizationStatus(for: .systemAudio)
             if auth == .denied || auth == .restricted {
-                musicSyncStatus = .permissionDenied(.systemAudio, Self.systemAudioPermissionMessage)
-                statusMessage = Self.systemAudioPermissionMessage
+                failMusicCapturePermissionDenied(.systemAudio, message: Self.systemAudioPermissionMessage)
                 return
             }
             if !userInitiated && !settings.hasConfirmedSystemAudioPermission {
-                musicSyncStatus = .permissionDenied(.systemAudio, Self.systemAudioPermissionMessage)
-                statusMessage = Self.systemAudioPermissionMessage
+                failMusicCapturePermissionDenied(.systemAudio, message: Self.systemAudioPermissionMessage)
                 return
             }
         }
+
+        let captureTarget: AudioTarget = inputKind == .systemAudio
+            ? settings.musicAudioTarget
+            : .allSystemAudio
 
         renderKernel.resetMusicForCaptureStart(now: environment.clock.now)
         let ringBuffer = renderKernel.audioBuffer
 
+        let startResult: AudioCaptureStartResult
         do {
-            try await environment.audioCapture.startCapture(source: inputKind) { chunk in
+            startResult = try await environment.audioCapture.startCapture(
+                source: inputKind,
+                target: captureTarget
+            ) { chunk in
                 ringBuffer.append(chunk)
             }
-        } catch let err as AudioCaptureError {
-            switch err {
-            case let .permissionDenied(kind, message):
-                musicSyncStatus = .permissionDenied(kind, message)
-                statusMessage = message
-            case let .unavailable(_, message), let .hardwareFailure(_, message):
-                musicSyncStatus = .unavailable(message)
-                statusMessage = message
-            }
-            appendDebugLog("Music capture failed: \(err.localizedDescription)")
-            return
         } catch {
-            let message = error.localizedDescription
-            musicSyncStatus = .unavailable(message)
-            statusMessage = message
-            appendDebugLog("Music capture failed: \(message)")
+            handleMusicCaptureStartFailure(error: error, source: source, generation: generation)
             return
         }
 
+        guard musicCaptureGeneration == generation else {
+            if startResult == .attached && desiredMusicCaptureGeneration == nil {
+                await environment.audioCapture.stopCapture()
+            }
+            return
+        }
+
+        switch startResult {
+        case .waitingForTarget:
+            let nextStatus = MusicSyncStatus.waitingForTarget(source, captureTarget)
+            let shouldSwitchToMusicMode = (attachMode == .explicitStart)
+                || (source == .pcdevice && settings.mode == .hardware && settings.hardwareMusicSyncActive)
+            let targetMode = shouldSwitchToMusicMode ? LightingMode.music : settings.mode
+            let wasAlreadyWaitingForSameTarget = (musicSyncStatus == nextStatus)
+                && !isMusicCaptureRunning
+                && settings.mode == targetMode
+                && !settings.hardwareMusicSyncActive
+            desiredMusicCaptureGeneration = nil
+            armedMusicWaitUserInitiated = userInitiated
+            isMusicCaptureRunning = false
+            musicSyncStatus = nextStatus
+            statusMessage = nil
+            renderKernel.resetMusicStopped()
+            if settings.mode != targetMode || settings.hardwareMusicSyncActive {
+                settings.mode = targetMode
+                settings.hardwareMusicSyncActive = false
+                scheduleSettingsSave()
+            }
+            if !wasAlreadyWaitingForSameTarget {
+                appendDebugLog("Music capture armed, waiting for audio target: \(captureTarget.displayName)")
+                invalidateFrameCache()
+            }
+            return
+
+        case .attached:
+            break
+        }
+
+        armedMusicWaitUserInitiated = false
         if inputKind == .systemAudio && !settings.hasConfirmedSystemAudioPermission {
             settings.hasConfirmedSystemAudioPermission = true
         }
-        isMusicCaptureRunning = true
-        musicSyncStatus = .listening(source)
         statusMessage = nil
 
         if source == .pcdevice {
             let idx = max(0, min(255, settings.devMusicIdx))
             settings.devMusicIdx = idx
-            settings.mode = .hardware
-            settings.hardwareMusicSyncActive = true
-            isHardwareLightTurnedOff = false
-            hardwarePowerGeneration &+= 1
-            await sendControllerMusicEffect(index: idx)
-        } else {
+
+            let shouldEnterHardwareMode: Bool
+            let shouldSendHardwareInit: Bool
+            switch attachMode {
+            case .explicitStart:
+                shouldEnterHardwareMode = true
+                shouldSendHardwareInit = settings.power
+            case .attachFromWait:
+                let isWaitingInMusicOrHardwareMusic = settings.mode == .music
+                    || (settings.mode == .hardware && settings.hardwareMusicSyncActive)
+                shouldEnterHardwareMode = isWaitingInMusicOrHardwareMusic
+                shouldSendHardwareInit = isWaitingInMusicOrHardwareMusic && settings.power
+            case .liveHotSwap:
+                shouldEnterHardwareMode = settings.mode == .hardware && settings.hardwareMusicSyncActive
+                shouldSendHardwareInit = false
+            }
+
+            if shouldEnterHardwareMode {
+                settings.mode = .hardware
+                settings.hardwareMusicSyncActive = true
+                isHardwareLightTurnedOff = !settings.power
+            }
+
+            if shouldSendHardwareInit {
+                hardwarePowerGeneration &+= 1
+                await sendControllerMusicEffect(index: idx)
+                guard musicCaptureGeneration == generation else {
+                    if desiredMusicCaptureGeneration == nil {
+                        await environment.audioCapture.stopCapture()
+                    }
+                    return
+                }
+            }
+        } else if attachMode == .explicitStart {
             settings.mode = .music
             settings.hardwareMusicSyncActive = false
         }
+
+        isMusicCaptureRunning = true
+        musicSyncStatus = .listening(source, captureTarget)
 
         invalidateFrameCache()
         scheduleSettingsSave()

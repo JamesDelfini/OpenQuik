@@ -28,6 +28,8 @@ final class StatusItemController: NSObject {
         observeSessionForIconUpdates()
     }
 
+    private var hostingController: NSHostingController<MenuBarPopoverView>?
+
     private func configurePopover() {
         popover.behavior = .transient
         popover.animates = true
@@ -43,7 +45,31 @@ final class StatusItemController: NSObject {
                 self?.onQuit()
             }
         )
-        popover.contentViewController = NSHostingController(rootView: rootView)
+        let controller = NSHostingController(rootView: rootView)
+        hostingController = controller
+        popover.contentViewController = controller
+    }
+
+    /// Pre-measures the hosted SwiftUI view before `NSPopover.show(...)` so AppKit positions
+    /// the popover window's initial `origin.y` for the actual content height (e.g. expanded Music
+    /// quick controls) rather than `NSPopover`'s default 320pt height, which would push the top
+    /// of the popover above the menu bar. Keeps default `NSHostingController.sizingOptions` so
+    /// in-place height changes while open resize smoothly via intrinsic content size without
+    /// multi-display status-item anchor jumps.
+    func preparePopoverSizeForShow() {
+        guard let controller = hostingController else { return }
+        let view = controller.view
+        view.layoutSubtreeIfNeeded()
+        let fitting = view.fittingSize
+        if fitting.width > 0 && fitting.height > 0, popover.contentSize != fitting {
+            popover.contentSize = fitting
+        }
+    }
+
+    func showPopover(relativeTo positioningRect: NSRect, of positioningView: NSView) {
+        preparePopoverSizeForShow()
+        popover.show(relativeTo: positioningRect, of: positioningView, preferredEdge: .minY)
+        popover.contentViewController?.view.window?.makeKey()
     }
 
     private func configureStatusButton() {
@@ -58,11 +84,27 @@ final class StatusItemController: NSObject {
         withObservationTracking {
             _ = session.connectionState
             _ = session.settings.power
+            _ = session.settings.mode
+            _ = session.settings.musicSrc
+            _ = session.settings.musicDimming.preset
+            _ = session.musicDimmingCompareClassic
+            _ = session.isMusicSyncActive
+            _ = session.musicSyncStatus
+            _ = session.isScreenCaptureRunning
+            _ = session.screenSyncError
+            _ = session.statusMessage
+            _ = session.attachedDevices.count
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.updateStatusIcon()
                 self.observeSessionForIconUpdates()
+                if self.popover.isShown {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.popover.isShown else { return }
+                        self.preparePopoverSizeForShow()
+                    }
+                }
             }
         }
     }
@@ -113,8 +155,7 @@ final class StatusItemController: NSObject {
         if popover.isShown {
             popover.performClose(sender)
         } else {
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+            showPopover(relativeTo: button.bounds, of: button)
         }
     }
 }

@@ -1,15 +1,20 @@
+import AppKit
 import AudioToolbox
 import AVFoundation
 import CoreAudio
+import Darwin
 import Foundation
 import OpenDXCore
 
 /// Native macOS audio capture adapter:
 /// - `.systemAudio`: Core Audio Process Tap (`AudioHardwareCreateProcessTap` + tap-only aggregate device)
-///   capturing all Mac system output (speakers, headphones, Bluetooth, HDMI/DisplayPort) without virtual drivers.
+///   supporting either **All Mac Audio** (global tap excluding OpenDX Remastered) or a single
+///   application **Audio Target** (stereo process mixdown across the app and its audio helper processes).
 /// - `.microphone`: `AVAudioEngine` input tap with `AVCaptureDevice` permission preflight/request.
 final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable {
     private struct ActiveProcessTap {
+        var target: AudioTarget
+        var tappedProcessObjectIDs: Set<AudioObjectID>
         var tapID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
         var aggregateDeviceID: AudioObjectID = AudioObjectID(kAudioObjectUnknown)
         var ioProcID: AudioDeviceIOProcID?
@@ -19,9 +24,27 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         let engine: AVAudioEngine
     }
 
+    private struct CoreAudioProcessInfo {
+        let objectID: AudioObjectID
+        let pid: pid_t
+        let bundleIdentifier: String?
+        let isRunningOutput: Bool
+    }
+
+    private struct ObservingResources {
+        let workspaceObservers: [NSObjectProtocol]
+        let processListBlock: AudioObjectPropertyListenerBlock?
+        let outputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock]
+    }
+
+    private let stateQueueKey = DispatchSpecificKey<UInt8>()
     private let stateQueue = DispatchQueue(
         label: "\(AppBranding.bundleIdentifier).audio.state",
         qos: .userInitiated
+    )
+    private let listenerQueue = DispatchQueue(
+        label: "\(AppBranding.bundleIdentifier).audio.listeners",
+        qos: .utility
     )
     private let ioQueue = DispatchQueue(
         label: "\(AppBranding.bundleIdentifier).audio.io",
@@ -31,10 +54,32 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
     private var activeTap: ActiveProcessTap?
     private var activeMic: ActiveMicrophone?
 
+    private var targetListChangeHandler: (@Sendable ([AudioTargetApplication]) -> Void)?
+    private var targetProcessChangeHandler: (@Sendable (String) -> Void)?
+    private var isObservingTargets = false
+    private var processListListenerBlock: AudioObjectPropertyListenerBlock?
+    private var perProcessOutputListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var workspaceObservers: [NSObjectProtocol] = []
+    private var pendingTargetRefreshWorkItem: DispatchWorkItem?
+    private var pendingTargetProcessChangeWorkItem: DispatchWorkItem?
+
+    init() {
+        stateQueue.setSpecific(key: stateQueueKey, value: 1)
+    }
+
     deinit {
-        stateQueue.sync {
+        let cleanup: ObservingResources
+        if DispatchQueue.getSpecific(key: stateQueueKey) != nil {
+            cleanup = takeObservingResourcesLocked()
             tearDownActiveCaptureLocked()
+        } else {
+            cleanup = stateQueue.sync {
+                let resources = takeObservingResourcesLocked()
+                tearDownActiveCaptureLocked()
+                return resources
+            }
         }
+        Self.removeObservingResources(cleanup, listenerQueue: listenerQueue)
     }
 
     func authorizationStatus(for source: AudioInputKind) -> PermissionStatus {
@@ -65,23 +110,50 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         }
     }
 
+    func listAudioTargets() -> [AudioTargetApplication] {
+        Self.enumerateAudioTargets()
+    }
+
+    func setTargetListChangeHandler(_ handler: @escaping @Sendable ([AudioTargetApplication]) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.targetListChangeHandler = handler
+            self.startObservingTargetsLocked()
+        }
+    }
+
+    func setTargetProcessChangeHandler(_ handler: @escaping @Sendable (String) -> Void) {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.targetProcessChangeHandler = handler
+            self.startObservingTargetsLocked()
+        }
+    }
+
     func startCapture(
         source: AudioInputKind,
+        target: AudioTarget,
         handler: @escaping @Sendable (AudioPCMChunk) -> Void
-    ) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            stateQueue.async { [self] in
-                tearDownActiveCaptureLocked()
+    ) async throws -> AudioCaptureStartResult {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<AudioCaptureStartResult, Error>) in
+            stateQueue.async { [weak self] in
+                guard let self else {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                self.tearDownActiveCaptureLocked()
                 do {
+                    let result: AudioCaptureStartResult
                     switch source {
                     case .systemAudio:
-                        try startCoreAudioProcessTapLocked(handler: handler)
+                        result = try self.startCoreAudioProcessTapLocked(target: target, handler: handler)
                     case .microphone:
-                        try startMicrophoneEngineLocked(handler: handler)
+                        try self.startMicrophoneEngineLocked(handler: handler)
+                        result = .attached
                     }
-                    continuation.resume()
+                    continuation.resume(returning: result)
                 } catch {
-                    tearDownActiveCaptureLocked()
+                    self.tearDownActiveCaptureLocked()
                     continuation.resume(throwing: error)
                 }
             }
@@ -90,32 +162,550 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
 
     func stopCapture() async {
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            stateQueue.async { [self] in
-                tearDownActiveCaptureLocked()
+            stateQueue.async { [weak self] in
+                self?.tearDownActiveCaptureLocked()
                 continuation.resume()
             }
         }
     }
 
-    // MARK: - Core Audio Process Tap (macOS 14.2+)
+    // MARK: - Live Target & Core Audio Process Observation
 
-    private func startCoreAudioProcessTapLocked(
-        handler: @escaping @Sendable (AudioPCMChunk) -> Void
-    ) throws {
-        let excludedProcesses = currentProcessExcludedAudioObjects()
+    private func handleTargetTopologyChanged() {
+        stateQueue.async { [weak self] in
+            guard let self else { return }
+            self.syncPerProcessOutputListenersLocked()
+            self.evaluateActiveTapProcessesLocked()
+            self.scheduleTargetListRefreshLocked()
+        }
+    }
 
-        let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
-        tapDescription.name = "\(AppBranding.displayName) System Audio Tap"
-        tapDescription.isPrivate = true
-        tapDescription.muteBehavior = .unmuted
+    private func startObservingTargetsLocked() {
+        guard !isObservingTargets else { return }
+        isObservingTargets = true
 
-        var tapID = AudioObjectID(kAudioObjectUnknown)
-        let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
-        guard tapStatus == noErr, tapID != AudioObjectID(kAudioObjectUnknown) else {
-            throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
+        var processListAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleTargetTopologyChanged()
+        }
+        let status = AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &processListAddress,
+            listenerQueue,
+            listBlock
+        )
+        if status == noErr {
+            processListListenerBlock = listBlock
         }
 
-        var tapState = ActiveProcessTap(tapID: tapID)
+        syncPerProcessOutputListenersLocked()
+
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let workspaceNotifications: [NSNotification.Name] = [
+            NSWorkspace.didLaunchApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification
+        ]
+        workspaceObservers = workspaceNotifications.map { name in
+            workspaceCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.handleTargetTopologyChanged()
+            }
+        }
+    }
+
+    private func evaluateActiveTapProcessesLocked() {
+        guard let tap = activeTap,
+              case let .application(targetBundleID, _) = tap.target else {
+            return
+        }
+
+        let currentMatchedIDs = Set(Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: targetBundleID))
+        if currentMatchedIDs == tap.tappedProcessObjectIDs {
+            pendingTargetProcessChangeWorkItem?.cancel()
+            pendingTargetProcessChangeWorkItem = nil
+            return
+        }
+
+        if currentMatchedIDs.isEmpty {
+            // Targeted app quit or all audio helper processes disappeared: tear down the stale tap immediately.
+            pendingTargetProcessChangeWorkItem?.cancel()
+            pendingTargetProcessChangeWorkItem = nil
+            tearDownActiveCaptureLocked()
+            targetProcessChangeHandler?(targetBundleID)
+            return
+        }
+
+        // Helper process respawned or a new audio helper joined: coalesce rapid churn before re-attaching.
+        pendingTargetProcessChangeWorkItem?.cancel()
+        let expectedBundleID = targetBundleID
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingTargetProcessChangeWorkItem = nil
+            guard let activeTap = self.activeTap,
+                  case let .application(activeBundleID, _) = activeTap.target,
+                  activeBundleID == expectedBundleID else {
+                return
+            }
+            let latestMatchedIDs = Set(Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: activeBundleID))
+            guard latestMatchedIDs != activeTap.tappedProcessObjectIDs else {
+                return
+            }
+            if latestMatchedIDs.isEmpty {
+                self.tearDownActiveCaptureLocked()
+            }
+            self.targetProcessChangeHandler?(activeBundleID)
+        }
+        pendingTargetProcessChangeWorkItem = workItem
+        stateQueue.asyncAfter(deadline: .now() + .milliseconds(120), execute: workItem)
+    }
+
+    private func takeObservingResourcesLocked() -> ObservingResources {
+        pendingTargetRefreshWorkItem?.cancel()
+        pendingTargetRefreshWorkItem = nil
+        pendingTargetProcessChangeWorkItem?.cancel()
+        pendingTargetProcessChangeWorkItem = nil
+        targetListChangeHandler = nil
+        targetProcessChangeHandler = nil
+
+        let capturedObservers = workspaceObservers
+        workspaceObservers.removeAll()
+
+        let capturedProcessListBlock = processListListenerBlock
+        processListListenerBlock = nil
+
+        let capturedOutputListeners = perProcessOutputListeners
+        perProcessOutputListeners.removeAll()
+
+        isObservingTargets = false
+        return ObservingResources(
+            workspaceObservers: capturedObservers,
+            processListBlock: capturedProcessListBlock,
+            outputListeners: capturedOutputListeners
+        )
+    }
+
+    private static func removeObservingResources(
+        _ resources: ObservingResources,
+        listenerQueue: DispatchQueue
+    ) {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for observer in resources.workspaceObservers {
+            workspaceCenter.removeObserver(observer)
+        }
+
+        if let listBlock = resources.processListBlock {
+            var processListAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &processListAddress,
+                listenerQueue,
+                listBlock
+            )
+        }
+
+        var outputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for (objectID, block) in resources.outputListeners {
+            _ = AudioObjectRemovePropertyListenerBlock(
+                objectID,
+                &outputAddress,
+                listenerQueue,
+                block
+            )
+        }
+    }
+
+    private func syncPerProcessOutputListenersLocked() {
+        let currentIDs = Set(Self.queryCoreAudioProcessObjectIDs())
+        var outputAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+
+        for (objectID, block) in perProcessOutputListeners where !currentIDs.contains(objectID) {
+            _ = AudioObjectRemovePropertyListenerBlock(objectID, &outputAddress, listenerQueue, block)
+            perProcessOutputListeners.removeValue(forKey: objectID)
+        }
+
+        for objectID in currentIDs where perProcessOutputListeners[objectID] == nil {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.stateQueue.async { [weak self] in
+                    self?.scheduleTargetListRefreshLocked()
+                }
+            }
+            let status = AudioObjectAddPropertyListenerBlock(
+                objectID,
+                &outputAddress,
+                listenerQueue,
+                block
+            )
+            if status == noErr {
+                perProcessOutputListeners[objectID] = block
+            }
+        }
+    }
+
+    private func scheduleTargetListRefreshLocked() {
+        pendingTargetRefreshWorkItem?.cancel()
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self, let handler = self.targetListChangeHandler else { return }
+            let targets = Self.enumerateAudioTargets()
+            handler(targets)
+        }
+        pendingTargetRefreshWorkItem = workItem
+        stateQueue.asyncAfter(deadline: .now() + .milliseconds(120), execute: workItem)
+    }
+
+    // MARK: - Running Application Discovery & Multi-Process Matching
+
+    private static func isSelfApplication(bundleIdentifier: String?, pid: pid_t) -> Bool {
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            return true
+        }
+        guard let bundleIdentifier, !bundleIdentifier.isEmpty else {
+            return false
+        }
+        let lower = bundleIdentifier.lowercased()
+        if lower == AppBranding.bundleIdentifier.lowercased() {
+            return true
+        }
+        if let mainBundleID = Bundle.main.bundleIdentifier?.lowercased(), lower == mainBundleID {
+            return true
+        }
+        return false
+    }
+
+    private static func bundleIDMatches(_ candidate: String?, targetBundleID: String) -> Bool {
+        guard let candidate, !candidate.isEmpty else { return false }
+        let lowerCandidate = candidate.lowercased()
+        let lowerTarget = targetBundleID.lowercased()
+        return lowerCandidate == lowerTarget || lowerCandidate.hasPrefix("\(lowerTarget).")
+    }
+
+    private static func parentPID(of pid: pid_t) -> pid_t? {
+        guard pid > 1 else { return nil }
+        var info = proc_bsdinfo()
+        let expectedSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let actualSize = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, expectedSize)
+        guard actualSize == expectedSize else { return nil }
+        let ppid = pid_t(info.pbi_ppid)
+        return ppid > 1 && ppid != pid ? ppid : nil
+    }
+
+    private static func processBelongsToApplication(
+        _ process: CoreAudioProcessInfo,
+        targetBundleID: String,
+        targetPIDs: Set<pid_t>,
+        pidToBundleID: [pid_t: String],
+        parentCache: inout [pid_t: pid_t?]
+    ) -> Bool {
+        if isSelfApplication(bundleIdentifier: process.bundleIdentifier, pid: process.pid) {
+            return false
+        }
+        if targetPIDs.contains(process.pid) {
+            return true
+        }
+        if bundleIDMatches(process.bundleIdentifier, targetBundleID: targetBundleID) {
+            return true
+        }
+        if let workspaceBundleID = pidToBundleID[process.pid],
+           bundleIDMatches(workspaceBundleID, targetBundleID: targetBundleID) {
+            return true
+        }
+
+        // Walk parent-PID ancestry for multi-process audio helpers (Chrome, Edge, Arc, Spotify, Electron).
+        var currentPID = process.pid
+        var visited: Set<pid_t> = [currentPID]
+        for _ in 0..<16 {
+            let nextParent: pid_t?
+            if let cached = parentCache[currentPID] {
+                nextParent = cached
+            } else {
+                let queried = parentPID(of: currentPID)
+                parentCache[currentPID] = queried
+                nextParent = queried
+            }
+            guard let parent = nextParent, visited.insert(parent).inserted else {
+                break
+            }
+            if targetPIDs.contains(parent) {
+                return true
+            }
+            if let parentBundleID = pidToBundleID[parent],
+               bundleIDMatches(parentBundleID, targetBundleID: targetBundleID) {
+                return true
+            }
+            currentPID = parent
+        }
+        return false
+    }
+
+    private static func enumerateAudioTargets() -> [AudioTargetApplication] {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var pidToBundleID: [pid_t: String] = [:]
+        var desktopAppsByBundleID: [String: (displayName: String, pids: Set<pid_t>)] = [:]
+
+        for app in runningApps {
+            let pid = app.processIdentifier
+            let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let bundleID, !bundleID.isEmpty {
+                pidToBundleID[pid] = bundleID
+            }
+
+            guard app.activationPolicy == .regular,
+                  let bundleID, !bundleID.isEmpty,
+                  !isSelfApplication(bundleIdentifier: bundleID, pid: pid) else {
+                continue
+            }
+
+            let rawName = app.localizedName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let displayName = rawName.isEmpty ? bundleID : rawName
+
+            if var existing = desktopAppsByBundleID[bundleID] {
+                existing.pids.insert(pid)
+                if existing.displayName == bundleID && displayName != bundleID {
+                    existing.displayName = displayName
+                }
+                desktopAppsByBundleID[bundleID] = existing
+            } else {
+                desktopAppsByBundleID[bundleID] = (displayName: displayName, pids: [pid])
+            }
+        }
+
+        let coreAudioProcesses = queryCoreAudioProcesses()
+        var parentCache: [pid_t: pid_t?] = [:]
+
+        var targets: [AudioTargetApplication] = []
+        targets.reserveCapacity(desktopAppsByBundleID.count)
+
+        for (bundleID, appInfo) in desktopAppsByBundleID {
+            let isPlaying = coreAudioProcesses.contains { process in
+                process.isRunningOutput && processBelongsToApplication(
+                    process,
+                    targetBundleID: bundleID,
+                    targetPIDs: appInfo.pids,
+                    pidToBundleID: pidToBundleID,
+                    parentCache: &parentCache
+                )
+            }
+            targets.append(
+                AudioTargetApplication(
+                    bundleIdentifier: bundleID,
+                    displayName: appInfo.displayName,
+                    isPlayingAudio: isPlaying
+                )
+            )
+        }
+
+        return AudioTargetApplication.sortedForDisplay(targets)
+    }
+
+    private static func matchedCoreAudioProcessObjectIDs(forBundleIdentifier targetBundleID: String) -> [AudioObjectID] {
+        let runningApps = NSWorkspace.shared.runningApplications
+        var pidToBundleID: [pid_t: String] = [:]
+        var targetPIDs: Set<pid_t> = []
+
+        for app in runningApps {
+            let pid = app.processIdentifier
+            guard let bundleID = app.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !bundleID.isEmpty else {
+                continue
+            }
+            pidToBundleID[pid] = bundleID
+            if bundleIDMatches(bundleID, targetBundleID: targetBundleID),
+               !isSelfApplication(bundleIdentifier: bundleID, pid: pid) {
+                targetPIDs.insert(pid)
+            }
+        }
+
+        let coreAudioProcesses = queryCoreAudioProcesses()
+        var parentCache: [pid_t: pid_t?] = [:]
+        var matched: [AudioObjectID] = []
+        var seen: Set<AudioObjectID> = []
+
+        for process in coreAudioProcesses {
+            guard processBelongsToApplication(
+                process,
+                targetBundleID: targetBundleID,
+                targetPIDs: targetPIDs,
+                pidToBundleID: pidToBundleID,
+                parentCache: &parentCache
+            ) else {
+                continue
+            }
+            if seen.insert(process.objectID).inserted {
+                matched.append(process.objectID)
+            }
+        }
+        return matched
+    }
+
+    private static func queryCoreAudioProcessObjectIDs() -> [AudioObjectID] {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        let sizeStatus = AudioObjectGetPropertyDataSize(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &dataSize
+        )
+        guard sizeStatus == noErr, dataSize > 0 else { return [] }
+        let count = Int(dataSize) / MemoryLayout<AudioObjectID>.size
+        guard count > 0 else { return [] }
+
+        var objectIDs = [AudioObjectID](repeating: AudioObjectID(kAudioObjectUnknown), count: count)
+        var actualSize = dataSize
+        let dataStatus = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            0,
+            nil,
+            &actualSize,
+            &objectIDs
+        )
+        guard dataStatus == noErr else { return [] }
+        let validCount = min(count, Int(actualSize) / MemoryLayout<AudioObjectID>.size)
+        return objectIDs.prefix(validCount).filter { $0 != AudioObjectID(kAudioObjectUnknown) }
+    }
+
+    private static func queryCoreAudioProcesses() -> [CoreAudioProcessInfo] {
+        queryCoreAudioProcessObjectIDs().map { objectID in
+            CoreAudioProcessInfo(
+                objectID: objectID,
+                pid: processPID(for: objectID),
+                bundleIdentifier: processBundleIdentifier(for: objectID),
+                isRunningOutput: processIsRunningOutput(for: objectID)
+            )
+        }
+    }
+
+    private static func processPID(for processObjectID: AudioObjectID) -> pid_t {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyPID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var pid: pid_t = 0
+        var size = UInt32(MemoryLayout<pid_t>.size)
+        let status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &pid)
+        return status == noErr ? pid : 0
+    }
+
+    private static func processBundleIdentifier(for processObjectID: AudioObjectID) -> String? {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyBundleID,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfString: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        let status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &cfString)
+        guard status == noErr, let retained = cfString?.takeRetainedValue() else {
+            return nil
+        }
+        let trimmed = (retained as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func processIsRunningOutput(for processObjectID: AudioObjectID) -> Bool {
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningOutput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var isRunning: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        let status = AudioObjectGetPropertyData(processObjectID, &address, 0, nil, &size, &isRunning)
+        return status == noErr && isRunning != 0
+    }
+
+    // MARK: - Core Audio Process Tap (macOS 14.2+)
+
+    private static let maxProcessTapCreationAttempts = 3
+
+    private func createProcessTapLocked(
+        for target: AudioTarget
+    ) throws -> (description: CATapDescription, tapID: AudioObjectID, tappedProcessIDs: Set<AudioObjectID>)? {
+        switch target {
+        case .allSystemAudio:
+            let excludedProcesses = currentProcessExcludedAudioObjects()
+            let tapDescription = CATapDescription(stereoGlobalTapButExcludeProcesses: excludedProcesses)
+            tapDescription.name = "\(AppBranding.displayName) System Audio Tap"
+            tapDescription.isPrivate = true
+            tapDescription.muteBehavior = .unmuted
+
+            var tapID = AudioObjectID(kAudioObjectUnknown)
+            let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
+            guard tapStatus == noErr, tapID != AudioObjectID(kAudioObjectUnknown) else {
+                throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
+            }
+            return (tapDescription, tapID, [])
+
+        case let .application(bundleIdentifier, displayName):
+            var lastStatus: OSStatus = noErr
+            for attempt in 0..<Self.maxProcessTapCreationAttempts {
+                let matchedProcessIDs = Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier)
+                guard !matchedProcessIDs.isEmpty else {
+                    return nil
+                }
+                let tapDescription = CATapDescription(stereoMixdownOfProcesses: matchedProcessIDs)
+                tapDescription.name = "\(AppBranding.displayName) Audio Tap (\(displayName))"
+                tapDescription.isPrivate = true
+                tapDescription.muteBehavior = .unmuted
+
+                var tapID = AudioObjectID(kAudioObjectUnknown)
+                let tapStatus = AudioHardwareCreateProcessTap(tapDescription, &tapID)
+                if tapStatus == noErr && tapID != AudioObjectID(kAudioObjectUnknown) {
+                    return (tapDescription, tapID, Set(matchedProcessIDs))
+                }
+
+                lastStatus = tapStatus
+                guard tapStatus == kAudioHardwareBadObjectError else {
+                    throw Self.classifyProcessTapError(tapStatus, stage: "creating Core Audio process tap")
+                }
+
+                // Multi-process helper exit mid-creation: retry with fresh IDs; only wait if no processes remain.
+                if attempt + 1 == Self.maxProcessTapCreationAttempts,
+                   Self.matchedCoreAudioProcessObjectIDs(forBundleIdentifier: bundleIdentifier).isEmpty {
+                    return nil
+                }
+            }
+            throw Self.classifyProcessTapError(lastStatus, stage: "creating Core Audio process tap")
+        }
+    }
+
+    private func startCoreAudioProcessTapLocked(
+        target: AudioTarget,
+        handler: @escaping @Sendable (AudioPCMChunk) -> Void
+    ) throws -> AudioCaptureStartResult {
+        guard let createdTap = try createProcessTapLocked(for: target) else {
+            return .waitingForTarget
+        }
+        let tapDescription = createdTap.description
+        let tapID = createdTap.tapID
+        let tappedProcessIDs = createdTap.tappedProcessIDs
+
+        var tapState = ActiveProcessTap(
+            target: target,
+            tappedProcessObjectIDs: tappedProcessIDs,
+            tapID: tapID
+        )
         activeTap = tapState
 
         var format = AudioStreamBasicDescription()
@@ -187,6 +777,8 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
         guard startStatus == noErr else {
             throw Self.classifyProcessTapError(startStatus, stage: "starting system audio tap")
         }
+
+        return .attached
     }
 
     private func currentProcessExcludedAudioObjects() -> [AudioObjectID] {
@@ -411,6 +1003,9 @@ final class NativeAudioCaptureAdapter: AudioCaptureAdapter, @unchecked Sendable 
     // MARK: - Teardown
 
     private func tearDownActiveCaptureLocked() {
+        pendingTargetProcessChangeWorkItem?.cancel()
+        pendingTargetProcessChangeWorkItem = nil
+
         if let mic = activeMic {
             mic.engine.inputNode.removeTap(onBus: 0)
             mic.engine.stop()

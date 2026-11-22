@@ -25,6 +25,13 @@ struct MusicDimmingCard: View {
         )
     }
 
+    private var liveMusicTelemetryBinding: Binding<Bool> {
+        Binding(
+            get: { session.settings.showLiveMusicTelemetry },
+            set: { session.setShowLiveMusicTelemetry($0) }
+        )
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             headerRow
@@ -33,7 +40,7 @@ struct MusicDimmingCard: View {
             Divider().overlay(Color.white.opacity(0.08))
             dimmingSliderSection
             Divider().overlay(Color.white.opacity(0.08))
-            liveTelemetryPanel
+            liveTelemetrySection
             Divider().overlay(Color.white.opacity(0.08))
             advancedControlsSection
         }
@@ -181,7 +188,34 @@ struct MusicDimmingCard: View {
         }
     }
 
-    // MARK: - Live Telemetry
+    // MARK: - Live Music Telemetry
+
+    private var liveTelemetrySection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Live Music Telemetry")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.white.opacity(0.92))
+                    Text("Real-time audio input, auto-gain state, and physical wire output meters.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 8)
+
+                Toggle("Live Music Telemetry", isOn: liveMusicTelemetryBinding)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+            }
+
+            if session.settings.showLiveMusicTelemetry {
+                liveTelemetryPanel
+            }
+        }
+    }
 
     private var liveTelemetryPanel: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -191,7 +225,7 @@ struct MusicDimmingCard: View {
                     .foregroundStyle(.white.opacity(0.85))
                 Spacer()
                 if !session.isMusicCaptureRunning {
-                    Text("Stopped")
+                    Text(session.musicSyncStatus.isWaitingForTarget ? session.musicSyncStatus.badgeText : "Stopped")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }

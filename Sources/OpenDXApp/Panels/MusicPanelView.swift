@@ -5,6 +5,8 @@ import SwiftUI
 struct MusicPanelView: View {
     let session: OpenDXSession
 
+    @State private var isAudioTargetPopoverPresented = false
+
     private var sourceBinding: Binding<MusicSource> {
         Binding(
             get: { session.settings.musicSrc },
@@ -43,7 +45,11 @@ struct MusicPanelView: View {
     }
 
     private var isAppRenderedSource: Bool {
-        session.settings.musicSrc == .pc || session.settings.musicSrc == .mic
+        session.settings.musicSrc.isAppRendered
+    }
+
+    private var isSystemAudioSource: Bool {
+        session.settings.musicSrc.usesSystemAudio
     }
 
     private var isControllerEffectSource: Bool {
@@ -76,6 +82,9 @@ struct MusicPanelView: View {
                 }
             }
             .padding(20)
+        }
+        .onAppear {
+            session.refreshAudioTargets()
         }
     }
 
@@ -136,6 +145,8 @@ struct MusicPanelView: View {
         switch session.musicSyncStatus {
         case .listening, .controllerMicActive:
             return .green
+        case .waitingForTarget:
+            return .blue
         case .permissionDenied, .unavailable:
             return .orange
         case .stopped:
@@ -188,7 +199,7 @@ struct MusicPanelView: View {
                     .strokeBorder(Color.orange.opacity(0.35), lineWidth: 1)
             )
 
-        case .stopped, .listening, .controllerMicActive:
+        case .stopped, .listening, .waitingForTarget, .controllerMicActive:
             EmptyView()
         }
     }
@@ -211,8 +222,91 @@ struct MusicPanelView: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
+                if isSystemAudioSource {
+                    audioTargetRow
+                }
+
                 contextualSourceHint
             }
+        }
+    }
+
+    private var audioTargetRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Divider().overlay(Color.white.opacity(0.08))
+
+            HStack(spacing: 10) {
+                Text("Audio Target")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.white.opacity(0.9))
+
+                Spacer(minLength: 8)
+
+                Button {
+                    session.refreshAudioTargets()
+                    isAudioTargetPopoverPresented = true
+                } label: {
+                    HStack(spacing: 8) {
+                        audioTargetLeadingIndicator
+                        Text(session.selectedAudioTargetLabel)
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.95))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .frame(minWidth: 210, maxWidth: 280, alignment: .leading)
+                    .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $isAudioTargetPopoverPresented, arrowEdge: .bottom) {
+                    AudioTargetPopoverView(
+                        session: session,
+                        onSelect: { target in
+                            isAudioTargetPopoverPresented = false
+                            Task { await session.selectAudioTarget(target) }
+                        }
+                    )
+                }
+
+                Button {
+                    session.refreshAudioTargets()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var audioTargetLeadingIndicator: some View {
+        if session.settings.musicAudioTarget.isAllSystemAudio {
+            Image(systemName: "speaker.wave.2.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        } else if !session.isSelectedAudioTargetRunning {
+            Circle()
+                .fill(.orange)
+                .frame(width: 7, height: 7)
+        } else if session.isSelectedAudioTargetPlaying {
+            Circle()
+                .fill(.green)
+                .frame(width: 7, height: 7)
+        } else {
+            Image(systemName: "app.fill")
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -223,7 +317,7 @@ struct MusicPanelView: View {
             hintRow(
                 icon: "waveform",
                 color: .blue,
-                text: "Captures all Mac system audio natively via Core Audio Process Tap — works with speakers, headphones, Bluetooth, and HDMI/DisplayPort without virtual drivers. Requires Screen & System Audio Recording permission."
+                text: "Captures All Mac Audio or a single running app natively via Core Audio Process Tap — works with speakers, headphones, Bluetooth, and HDMI/DisplayPort without virtual drivers. Requires Screen & System Audio Recording permission."
             )
         case .mic:
             hintRow(

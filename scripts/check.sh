@@ -50,9 +50,25 @@ if [[ -n "${STRAY_TRANSPORT_WRITES}" ]]; then
     exit 1
 fi
 
+# 5. OpenDXCore must remain platform-independent (no UI or hardware framework imports)
+BANNED_CORE_IMPORTS="$(grep -rnE '^[[:space:]]*import[[:space:]]+(AppKit|SwiftUI|IOKit|ScreenCaptureKit|CoreAudio)\b' Sources/OpenDXCore/ || true)"
+if [[ -n "${BANNED_CORE_IMPORTS}" ]]; then
+    echo "error: platform/UI framework import found in Sources/OpenDXCore/ (route through PlatformEnvironment):" >&2
+    echo "${BANNED_CORE_IMPORTS}" >&2
+    exit 1
+fi
+
+# 6. Swift 6.0 CI parity: async closure parameters on @MainActor session helpers must be annotated @MainActor or @Sendable
+UNANNOTATED_ASYNC_CLOSURES="$(grep -rnE 'func [A-Za-z0-9_]+.*:[[:space:]]*\(\)[[:space:]]*async\b' Sources/OpenDXCore/Session/ || true)"
+if [[ -n "${UNANNOTATED_ASYNC_CLOSURES}" ]]; then
+    echo "error: unannotated '() async' closure parameter in Sources/OpenDXCore/Session/ (annotate with @MainActor or @Sendable for Swift 6.0 CI):" >&2
+    echo "${UNANNOTATED_ASYNC_CLOSURES}" >&2
+    exit 1
+fi
+
 echo "==> Mechanical invariant checks passed."
 
-# 5. Run SwiftPM build + full test suite (auto-handle restricted sandboxes)
+# 7. Run SwiftPM build + full test suite (auto-handle restricted sandboxes)
 SWIFT_TEST_ARGS=()
 if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]] || ! mkdir -p "${HOME}/Library/org.swift.swiftpm/cache" 2>/dev/null; then
     export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-cache}"

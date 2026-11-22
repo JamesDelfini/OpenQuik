@@ -122,6 +122,65 @@ public enum AudioInputKind: String, Equatable, Sendable {
     case microphone
 }
 
+public struct AudioTargetApplication: Identifiable, Equatable, Hashable, Codable, Sendable {
+    public var id: String { bundleIdentifier }
+    public let bundleIdentifier: String
+    public let displayName: String
+    public let isPlayingAudio: Bool
+    public let isRunning: Bool
+
+    public init(
+        bundleIdentifier: String,
+        displayName: String,
+        isPlayingAudio: Bool = false,
+        isRunning: Bool = true
+    ) {
+        self.bundleIdentifier = bundleIdentifier
+        self.displayName = displayName
+        self.isPlayingAudio = isPlayingAudio
+        self.isRunning = isRunning
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.bundleIdentifier = try c.decode(String.self, forKey: .bundleIdentifier)
+        self.displayName = try c.decode(String.self, forKey: .displayName)
+        self.isPlayingAudio = try c.decodeIfPresent(Bool.self, forKey: .isPlayingAudio) ?? false
+        self.isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? true
+    }
+
+    public var asAudioTarget: AudioTarget {
+        .application(bundleIdentifier: bundleIdentifier, displayName: displayName)
+    }
+
+    public func matchesSearchQuery(_ query: String) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        return displayName.localizedCaseInsensitiveContains(trimmed)
+            || bundleIdentifier.localizedCaseInsensitiveContains(trimmed)
+    }
+
+    public static func sortedForDisplay<S: Sequence>(_ targets: S) -> [AudioTargetApplication]
+        where S.Element == AudioTargetApplication
+    {
+        targets.sorted { lhs, rhs in
+            if lhs.isPlayingAudio != rhs.isPlayingAudio {
+                return lhs.isPlayingAudio && !rhs.isPlayingAudio
+            }
+            let nameOrder = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+            if nameOrder != .orderedSame {
+                return nameOrder == .orderedAscending
+            }
+            return lhs.bundleIdentifier.localizedCaseInsensitiveCompare(rhs.bundleIdentifier) == .orderedAscending
+        }
+    }
+}
+
+public enum AudioCaptureStartResult: Equatable, Sendable {
+    case attached
+    case waitingForTarget
+}
+
 public struct AudioPCMChunk: Equatable, Sendable {
     public let samples: [Float]
     public let sampleRate: Double

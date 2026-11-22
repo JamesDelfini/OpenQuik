@@ -32,12 +32,16 @@ The original OpenDX reverse-engineered the Robobloq/QuikLight wire protocol (`SC
   - **Mac Microphone:** Live ambient capture via `AVAudioEngine`.
   - **Controller Built-In Microphone:** Direct hardware music mode (`RB 0x85 [3, idx]`) with `0–255` effect steppers.
   - **Mac Audio → Controller Rhythm (`0x98`, Experimental):** Streams Mac audio loudness (`0–100`) every 50 ms to compatible USB-HID firmware (`1.8.2+`).
+- **Per-App Audio Target (`All Mac Audio` vs Single App):**
+  - Target either **All Mac Audio** or isolate a single application (Spotify, Apple Music, Chrome, Safari, Discord, etc.) across both Mac system-audio sources (`pc` and `pcdevice`), including multi-process helper audio bundles.
+  - **Search & Persisted Favorites (★):** Filter running apps by name or bundle ID, pin favorite apps to the top of the **Audio Target** popover, and select offline favorites before launching them.
+  - **Live Hot-Swap & Armed `Waiting for <App>…` Auto-Attach:** Switch targets on the fly without stopping Music Sync. When a targeted app is closed or not playing yet, Music Sync enters an armed `Waiting for <App>…` state (LEDs dark, zero audio bleed from other apps) and attaches automatically the moment the app starts outputting audio.
 - **5 Visualizer Styles:** Spectrum (`2048`-pt `vDSP` FFT across `40 Hz – 14 kHz`), Bass pulse, VU meter, Beat flash, and Energy flow — with sensitivity (`10–200%`), custom color / rainbow toggle, and symmetrical mirror mode.
 - **Dimming & Dynamics Engine:**
   - **5 Persisted Presets:** `Classic`, `Balanced` (default), `Deep Contrast`, `Ambient Glow`, and `Fixed Ref` (disables auto-gain boost).
   - **Unified Dimming Slider (`0–100%`):** Smoothly sweeps from `Classic` → `Balanced` → `Deep Contrast`.
   - **Compare Classic & Reset Peak:** One-click live A/B comparison against original linear OpenDX response without losing your saved recipe, plus instant auto-gain peak reset.
-  - **Live Signal & Physical Wire Telemetry:** Real-time readouts and level bars for raw audio, gated level, auto-gain peak/boost, physical wire peak/average (`0–255`), and dark LED count.
+  - **Opt-In Live Music Telemetry:** Toggleable real-time readouts and level bars (off by default for zero background overhead) for raw audio, gated level, auto-gain peak/boost, physical wire peak/average (`0–255`), and dark LED count.
   - **7 Advanced DSP & LED Knobs:** Auto-Gain Floor, Peak Memory Decay, Noise Gate, Response Curve, physical-strip LED Gamma (`1.0–3.0` for linear-PWM WS2812 LEDs), Idle Glow Floor, and Release Speed.
 
 ### Screen Sync (Ambilight)
@@ -49,7 +53,7 @@ The original OpenDX reverse-engineered the Robobloq/QuikLight wire protocol (`SC
 - **Master Power Sync:** Master power Off/On seamlessly sends `RB 0x97` (hardware light off) and restores the active hardware effect (`RB 0x85`) on power-on.
 
 ### Native macOS Menu Bar & Lifecycle
-- **Menu-Bar Resident (`LSUIElement`):** Runs quietly in the macOS menu bar with a focused popover for instant connection status, device switching, master power, brightness, quick mode switching, independent Music/Screen Sync Start/Stop controls, and opening the Full Main Window.
+- **Menu-Bar Resident (`LSUIElement`):** Runs quietly in the macOS menu bar with a focused popover for instant connection status, device switching, master power, a flat continuous brightness slider, quick mode switching, in-popover **Visualization Style** & **Dimming & Dynamics** preset pill grids (when Music mode is selected with an app-rendered source), independent Music/Screen Sync Start/Stop controls with live Audio Target status, and opening the Full Main Window.
 - **System Lifecycle Integration:** Launch at Login (`SMAppService`), optional auto-off on macOS sleep with clean restore on wake, optional turn-off on quit, and automatic App Nap prevention while actively streaming LED frames.
 - **Diagnostics:** Built-in **Settings → Debug Log** showing live TX/RX hex frames and transport events (capped at 200 lines) with one-click **Copy** and **Clear**.
 

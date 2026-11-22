@@ -15,6 +15,7 @@ public final class OpenDXSession {
     public internal(set) var statusMessage: String?
     public internal(set) var isMusicCaptureRunning: Bool = false
     public internal(set) var musicSyncStatus: MusicSyncStatus = .stopped
+    public internal(set) var availableAudioTargets: [AudioTargetApplication] = []
     public internal(set) var isScreenCaptureRunning: Bool = false
     public internal(set) var hardwareState = HardwareModeState()
     public internal(set) var isReadingDeviceInfo: Bool = false
@@ -27,6 +28,11 @@ public final class OpenDXSession {
     public internal(set) var musicDimmingTelemetry: MusicDimmingTelemetry = .empty
 
     internal var lastMusicTelemetryUpdateTime: TimeInterval = -1
+    internal var musicCaptureGeneration: UInt64 = 0
+    internal var desiredMusicCaptureGeneration: UInt64?
+    internal var armedMusicWaitUserInitiated: Bool = false
+    internal var activeAudioTargetReconcileGeneration: UInt64?
+    internal var pendingAudioTargetReconcile: Bool = false
 
     internal let environment: PlatformEnvironment
     internal let screenSyncState = ScreenSyncState()
@@ -120,6 +126,7 @@ public final class OpenDXSession {
             }
         }
 
+        configureAudioTargets()
         configureScreenSync()
         configureLifecycle()
     }
@@ -291,6 +298,9 @@ public final class OpenDXSession {
         if mode == .hardware && settings.mode != .hardware {
             hardwareState.previousMode = settings.mode
         }
+        if mode != .music {
+            disarmWaitingMusicSyncIfNeeded()
+        }
         settings.mode = mode
         settings.hardwareMusicSyncActive = false
         pendingDeviceMusicAutoResume = false
@@ -361,7 +371,9 @@ public final class OpenDXSession {
     }
 
     public func setBrightness(_ brightness: Int) {
-        settings.brightness = max(0, min(100, brightness))
+        let clamped = max(0, min(100, brightness))
+        guard settings.brightness != clamped else { return }
+        settings.brightness = clamped
         scheduleSettingsSave()
     }
 
@@ -414,6 +426,7 @@ public final class OpenDXSession {
     }
 
     public func setStaticColor(_ color: LEDColor) {
+        disarmWaitingMusicSyncIfNeeded()
         settings.color = color
         settings.mode = .staticColor
         invalidateFrameCache()
@@ -524,7 +537,8 @@ public final class OpenDXSession {
             context: RenderContext(ledCount: n, time: elapsedTime, dt: dt, settings: settings),
             overrideActive: overrideActive,
             isMusicCaptureRunning: isMusicCaptureRunning,
-            musicDimming: effectiveMusicDimming
+            musicDimming: effectiveMusicDimming,
+            collectMusicTelemetry: settings.showLiveMusicTelemetry
         )
 
         let rendered: RenderedFrameOutput
@@ -540,7 +554,8 @@ public final class OpenDXSession {
             rendered = renderKernel.computeFrame(request)
         }
 
-        if let telemetry = rendered.musicTelemetry,
+        if settings.showLiveMusicTelemetry,
+           let telemetry = rendered.musicTelemetry,
            !offloadCompute || lastMusicTelemetryUpdateTime < 0 || (now - lastMusicTelemetryUpdateTime) >= 0.1 {
             if musicDimmingTelemetry != telemetry {
                 musicDimmingTelemetry = telemetry
