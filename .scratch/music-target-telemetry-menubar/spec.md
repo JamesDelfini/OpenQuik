@@ -1,6 +1,6 @@
 # OpenDX Remastered — Per-App Audio Target, Live Music Telemetry Toggle & Menu Bar Quick Controls (v1.1)
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 
@@ -143,3 +143,7 @@ Tests should exercise `OpenDXSession`'s public intents against `FakePlatformEnvi
 - **macOS Safari WebKit Quirk:** Unlike Chromium browsers (whose helper processes share the `com.google.Chrome.*` bundle ID prefix and parent PID), macOS Safari delegates media playback to system-owned `com.apple.WebKit.GPU` XPC services that may not inherit Safari's bundle ID prefix. Native adapter matching should prioritize exact bundle ID, sub-bundle prefix, and parent-PID ancestry, and document any Safari-specific XPC caveat cleanly if encountered during real hardware QA.
 - **ADR & Glossary Alignment:** All terminology follows `GLOSSARY.md` (**Audio Source**, **Audio Target**, **Live Music Telemetry**, **Debug Log**), and the Core Audio Process Tap architecture decision is recorded in `docs/adr/0001-per-app-audio-via-core-audio-process-tap.md`.
 - **Target Release:** Planned for **OpenDX Remastered v1.1.0** on a dedicated feature branch (merged to `main` only after `./scripts/check.sh`, code review, and real-hardware QA pass).
+
+## Comments
+
+- Resolved on integration branch `feat/music-target-telemetry-menubar` (`aec546e`). All 5 vertical-slice tickets (`01`–`05`) implemented via TDD, reviewed along both Standards and Spec axes, all findings fixed with regression tests, and verified (`134/134` tests passing across 9 suites, 0 warnings).
