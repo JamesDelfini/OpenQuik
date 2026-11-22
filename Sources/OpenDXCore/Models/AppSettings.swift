@@ -208,6 +208,85 @@ public enum MusicSource: String, CaseIterable, Codable, Sendable, Identifiable {
     }
 }
 
+public enum AudioTarget: Equatable, Hashable, Sendable {
+    case allSystemAudio
+    case application(bundleIdentifier: String, displayName: String)
+
+    public var displayName: String {
+        switch self {
+        case .allSystemAudio:
+            return "All Mac Audio"
+        case let .application(_, displayName):
+            return displayName
+        }
+    }
+
+    public var bundleIdentifier: String? {
+        switch self {
+        case .allSystemAudio:
+            return nil
+        case let .application(bundleIdentifier, _):
+            return bundleIdentifier
+        }
+    }
+
+    public var isAllSystemAudio: Bool {
+        if case .allSystemAudio = self { return true }
+        return false
+    }
+
+    public func matches(bundleIdentifier: String) -> Bool {
+        self.bundleIdentifier == bundleIdentifier
+    }
+}
+
+extension AudioTarget: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case bundleIdentifier
+        case displayName
+    }
+
+    private enum Kind: String, Codable {
+        case allSystemAudio
+        case application
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decodeIfPresent(Kind.self, forKey: .kind) ?? .allSystemAudio
+        switch kind {
+        case .allSystemAudio:
+            self = .allSystemAudio
+        case .application:
+            let rawBundleID = try c.decodeIfPresent(String.self, forKey: .bundleIdentifier) ?? ""
+            let bundleID = rawBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !bundleID.isEmpty else {
+                self = .allSystemAudio
+                return
+            }
+            let rawName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+            let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+            self = .application(
+                bundleIdentifier: bundleID,
+                displayName: name.isEmpty ? bundleID : name
+            )
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .allSystemAudio:
+            try c.encode(Kind.allSystemAudio, forKey: .kind)
+        case let .application(bundleIdentifier, displayName):
+            try c.encode(Kind.application, forKey: .kind)
+            try c.encode(bundleIdentifier, forKey: .bundleIdentifier)
+            try c.encode(displayName, forKey: .displayName)
+        }
+    }
+}
+
 public enum ScreenSyncStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case edges
     case average
@@ -353,6 +432,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
 
     public var music: MusicStyle
     public var musicSrc: MusicSource
+    public var musicAudioTarget: AudioTarget
     public var devMusicIdx: Int
     public var sens: Int
     public var musicColor: LEDColor
@@ -402,6 +482,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         eff2: LEDColor = LEDColor(hex: "#ff0066")!,
         music: MusicStyle = .spectrum,
         musicSrc: MusicSource = .pc,
+        musicAudioTarget: AudioTarget = .allSystemAudio,
         devMusicIdx: Int = 0,
         sens: Int = 100,
         musicColor: LEDColor = LEDColor(hex: "#ff2a6d")!,
@@ -446,6 +527,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.eff2 = eff2
         self.music = music
         self.musicSrc = musicSrc
+        self.musicAudioTarget = musicAudioTarget
         self.devMusicIdx = devMusicIdx
         self.sens = sens
         self.musicColor = musicColor
@@ -512,6 +594,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         self.eff2 = try c.decodeIfPresent(LEDColor.self, forKey: .eff2) ?? defaults.eff2
         self.music = try c.decodeIfPresent(MusicStyle.self, forKey: .music) ?? defaults.music
         self.musicSrc = try c.decodeIfPresent(MusicSource.self, forKey: .musicSrc) ?? defaults.musicSrc
+        self.musicAudioTarget = try c.decodeIfPresent(AudioTarget.self, forKey: .musicAudioTarget) ?? defaults.musicAudioTarget
         self.devMusicIdx = try c.decodeIfPresent(Int.self, forKey: .devMusicIdx) ?? defaults.devMusicIdx
         self.sens = try c.decodeIfPresent(Int.self, forKey: .sens) ?? defaults.sens
         self.musicColor = try c.decodeIfPresent(LEDColor.self, forKey: .musicColor) ?? defaults.musicColor

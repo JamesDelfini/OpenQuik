@@ -380,6 +380,11 @@ final class FakeControllerTransport: ControllerTransportAdapter, Sendable {
 }
 
 final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
+    struct StartCall: Equatable, Sendable {
+        let source: AudioInputKind
+        let target: AudioTarget
+    }
+
     private struct State {
         var authStatuses: [AudioInputKind: PermissionStatus] = [
             .systemAudio: .unknown,
@@ -389,10 +394,17 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
             .systemAudio: true,
             .microphone: true
         ]
+        var availableTargets: [AudioTargetApplication] = []
+        var listAudioTargetsCallCount: Int = 0
+        var targetListChangeHandler: (@Sendable ([AudioTargetApplication]) -> Void)?
         var startError: (any Error)?
+        var startResult: AudioCaptureStartResult = .attached
+        var startResultHandler: (@Sendable (AudioInputKind, AudioTarget) -> AudioCaptureStartResult)?
         var activeSource: AudioInputKind?
+        var activeTarget: AudioTarget?
         var activeHandler: (@Sendable (AudioPCMChunk) -> Void)?
         var startedSources: [AudioInputKind] = []
+        var startedCaptures: [StartCall] = []
         var authorizationRequests: [AudioInputKind] = []
         var stopCount: Int = 0
     }
@@ -403,8 +415,20 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         state.withLock { $0.activeSource }
     }
 
+    var activeTarget: AudioTarget? {
+        state.withLock { $0.activeTarget }
+    }
+
     var startedSources: [AudioInputKind] {
         state.withLock { $0.startedSources }
+    }
+
+    var startedCaptures: [StartCall] {
+        state.withLock { $0.startedCaptures }
+    }
+
+    var listAudioTargetsCallCount: Int {
+        state.withLock { $0.listAudioTargetsCallCount }
     }
 
     var authorizationRequests: [AudioInputKind] {
@@ -423,8 +447,28 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         state.withLock { $0.requestResults[source] = granted }
     }
 
+    func setAvailableTargets(_ targets: [AudioTargetApplication]) {
+        state.withLock { $0.availableTargets = targets }
+    }
+
+    func emitTargetListChanged(_ targets: [AudioTargetApplication]) {
+        let handler = state.withLock { s -> (@Sendable ([AudioTargetApplication]) -> Void)? in
+            s.availableTargets = targets
+            return s.targetListChangeHandler
+        }
+        handler?(targets)
+    }
+
     func setStartError(_ error: (any Error)?) {
         state.withLock { $0.startError = error }
+    }
+
+    func setStartResult(_ result: AudioCaptureStartResult) {
+        state.withLock { $0.startResult = result }
+    }
+
+    func setStartResultHandler(_ handler: (@Sendable (AudioInputKind, AudioTarget) -> AudioCaptureStartResult)?) {
+        state.withLock { $0.startResultHandler = handler }
     }
 
     func pushPCM(_ chunk: AudioPCMChunk) {
@@ -445,24 +489,48 @@ final class FakeAudioCapture: AudioCaptureAdapter, Sendable {
         }
     }
 
-    func startCapture(source: AudioInputKind, handler: @escaping @Sendable (AudioPCMChunk) -> Void) async throws {
-        let errorToThrow: (any Error)? = state.withLock { s in
+    func listAudioTargets() -> [AudioTargetApplication] {
+        state.withLock { s in
+            s.listAudioTargetsCallCount += 1
+            return s.availableTargets
+        }
+    }
+
+    func setTargetListChangeHandler(_ handler: @escaping @Sendable ([AudioTargetApplication]) -> Void) {
+        state.withLock { $0.targetListChangeHandler = handler }
+    }
+
+    func startCapture(
+        source: AudioInputKind,
+        target: AudioTarget,
+        handler: @escaping @Sendable (AudioPCMChunk) -> Void
+    ) async throws -> AudioCaptureStartResult {
+        let outcome: Result<AudioCaptureStartResult, any Error> = state.withLock { s in
             if let err = s.startError {
-                return err
+                return .failure(err)
             }
-            s.activeSource = source
-            s.activeHandler = handler
+            let result = s.startResultHandler?(source, target) ?? s.startResult
             s.startedSources.append(source)
-            return nil
+            s.startedCaptures.append(StartCall(source: source, target: target))
+            switch result {
+            case .attached:
+                s.activeSource = source
+                s.activeTarget = target
+                s.activeHandler = handler
+            case .waitingForTarget:
+                s.activeSource = nil
+                s.activeTarget = nil
+                s.activeHandler = nil
+            }
+            return .success(result)
         }
-        if let errorToThrow {
-            throw errorToThrow
-        }
+        return try outcome.get()
     }
 
     func stopCapture() async {
         state.withLock { s in
             s.activeSource = nil
+            s.activeTarget = nil
             s.activeHandler = nil
             s.stopCount += 1
         }

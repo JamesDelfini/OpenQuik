@@ -199,14 +199,14 @@ struct MenuBarQuickControlsTests {
         #expect(session.settings.musicSrc.isAppRendered == true)
         #expect(session.isMusicSyncActive == true)
         #expect(session.musicSyncStatus.isActive == true)
-        #expect(session.musicSyncStatus.badgeText == "Listening · Mac audio")
+        #expect(session.musicSyncStatus.badgeText == "Listening · All Mac Audio")
 
         // Switching to non-Music modes hides Music tuning controls (mode != .music) while keeping Stop Music Sync & status active
         for nonMusicMode in [LightingMode.staticColor, .gradient, .effects, .screen] {
             session.setMode(nonMusicMode)
             #expect(session.settings.mode == nonMusicMode)
             #expect(session.isMusicSyncActive == true)
-            #expect(session.musicSyncStatus.badgeText == "Listening · Mac audio")
+            #expect(session.musicSyncStatus.badgeText == "Listening · All Mac Audio")
         }
 
         // Stopping Music Sync while in a non-Music mode clears active status without changing the selected mode
@@ -240,7 +240,7 @@ struct MenuBarQuickControlsTests {
         await session.startMusicSync(userInitiated: true)
         #expect(session.settings.musicSrc.isAppRendered == false)
         #expect(session.isMusicSyncActive == true)
-        #expect(session.musicSyncStatus.badgeText == "Streaming · 0x98 loudness")
+        #expect(session.musicSyncStatus.badgeText == "Streaming · 0x98 (All Mac Audio)")
         await session.stopMusicSync()
 
         // Permission denied guidance surfaces clearly for Menu Bar & Main Window

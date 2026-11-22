@@ -64,6 +64,7 @@ extension OpenDXSession {
         }
 
         refreshLaunchAtLoginStatus()
+        refreshAudioTargets()
 
         if !isLifecycleObserving {
             isLifecycleObserving = true
