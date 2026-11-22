@@ -202,6 +202,10 @@ public enum MusicSource: String, CaseIterable, Codable, Sendable, Identifiable {
         case .mic: return "Mac microphone → effects in this app → USB"
         }
     }
+
+    public var isAppRendered: Bool {
+        self == .pc || self == .mic
+    }
 }
 
 public enum ScreenSyncStyle: String, CaseIterable, Codable, Sendable, Identifiable {
