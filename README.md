@@ -1,14 +1,14 @@
-# OpenDX Remastered
+# OpenQuik
 
-A standalone, native macOS menu-bar LED strip controller for **Robobloq / QuikLight** USB lighting controllers (`1A86:FE07` USB-HID and `1A86:FE0C` USB-Serial), built in Swift 6, SwiftUI, and AppKit.
+A standalone, native macOS-only menu-bar LED strip controller for **Robobloq / QuikLight** USB lighting controllers (`1A86:FE07` USB-HID and `1A86:FE0C` USB-Serial), built in Swift 6, SwiftUI, and AppKit.
 
 ---
 
 ## Inspiration & Acknowledgements
 
-**OpenDX Remastered** is directly inspired by — and built with deep gratitude to — the open-source **[OpenDX](https://github.com/ayhamo/OpenDX)** project by **[@ayhamo](https://github.com/ayhamo)** (and forked/remastered here for native macOS).
+**OpenQuik** is directly inspired by — and built with deep gratitude to — the open-source **[OpenDX](https://github.com/ayhamo/OpenDX)** project by **[@ayhamo](https://github.com/ayhamo)**.
 
-The original OpenDX reverse-engineered the Robobloq/QuikLight wire protocol (`SC` fast frames, `RB` commands, `0x82` device info, `0x85` onboard effects, and `0x98` computer-rhythm streaming) and created the rich set of lighting effects, music visualizers, and screen-sync modes. **OpenDX Remastered** takes that foundation and remasters it from the ground up as a native macOS application — removing the need for a browser tab, local web server, or virtual audio loopback drivers, while adding native Core Audio system capture, ScreenCaptureKit ambilight, exclusive HID seizure, macOS menu-bar & sleep/wake lifecycle integration, and a live Music Sync Dimming & DSP engine.
+The original OpenDX reverse-engineered the Robobloq/QuikLight wire protocol (`SC` fast frames, `RB` commands, `0x82` device info, `0x85` onboard effects, and `0x98` computer-rhythm streaming) and created the rich set of lighting effects, music visualizers, and screen-sync modes. **OpenQuik** takes that foundation and builds a dedicated native macOS-only application from the ground up — removing the need for a browser tab, local web server, or virtual audio loopback drivers, while adding native Core Audio system capture, ScreenCaptureKit ambilight, exclusive HID seizure, macOS menu-bar & sleep/wake lifecycle integration, and a live Music Sync Dimming & DSP engine.
 
 ---
 
@@ -69,17 +69,34 @@ The original OpenDX reverse-engineered the Robobloq/QuikLight wire protocol (`SC
 
 ## Building & Running
 
-### Build the Signed `.app` Bundle
+### From the Command Line
+
+Build and package a signed `dist/OpenQuik.app`:
+
 ```bash
+make app
+# or directly:
 ./scripts/build-app.sh
-open dist/OpenDXRemastered.app
 ```
 
-### Run Verification Checks & Tests
+Build and launch immediately:
+
 ```bash
-./scripts/check.sh
+make run
 ```
-Runs repository invariant checks and the full Swift Testing suite (`OpenDXCoreTests`).
+
+### Development & Verification
+
+All `make` targets isolate Swift/Clang module caches per worktree under `/tmp/openquik-*` so concurrent builds and sandboxed environments stay clean:
+
+```bash
+make check          # Mechanical invariant checks + -warnings-as-errors swift test (or ./scripts/check.sh)
+make build          # Build OpenQuikCore and OpenQuikApp
+make test           # Full verbose swift test output
+make test-quiet     # Concise test suite summary (full output on failure)
+make install-hooks  # Configure git core.hooksPath=.githooks (pre-commit runs scripts/check.sh)
+make clean          # Remove .build and dist/OpenQuik.app
+```
 
 ### Retaining macOS Permissions Across Rebuilds
 macOS binds **Screen & System Audio Recording** and **Microphone** permissions to the app bundle's code signature. When no persistent certificate is found, `build-app.sh` falls back to ad-hoc signing (`codesign -s -`), which changes the signature hash on rebuild and may require re-toggling permissions in **System Settings → Privacy & Security**.
@@ -96,8 +113,8 @@ CODESIGN_IDENTITY="Your Local Cert Name" ./scripts/build-app.sh
 
 ```text
 Sources/
-  OpenDXCore/           # Platform-independent Swift 6 core (OpenDXSession, wire protocol, renderers, vDSP FFT, dimming engine)
-  OpenDXApp/
+  OpenQuikCore/           # Platform-independent Swift 6 core (OpenQuikSession, wire protocol, renderers, vDSP FFT, dimming engine)
+  OpenQuikApp/
     App/                # App entry point & AppDelegate lifecycle
     MainWindow/         # Full desktop window, sidebar navigation & live strip preview bar
     MenuBar/            # NSStatusItem & quick-control menu bar popover
@@ -105,10 +122,12 @@ Sources/
     Platform/           # IOKit HID, POSIX Serial, Core Audio Process Tap, ScreenCaptureKit, SMAppService & UserDefaults adapters
     Shared/             # Shared SwiftUI controls & styles
 Tests/
-  OpenDXCoreTests/      # Deterministic OpenDXSession seam tests via FakePlatformEnvironment
+  OpenQuikCoreTests/      # Deterministic OpenQuikSession seam tests via FakePlatformEnvironment
 scripts/
   build-app.sh          # Release/debug macOS .app assembler & code signer
-  check.sh              # Mechanical invariant checks + swift test runner
+  check.sh              # Mechanical invariant checks + -warnings-as-errors swift test runner
+  install-hooks.sh      # Activates .githooks/pre-commit via git core.hooksPath
+  test-quiet.sh         # Concise test summary wrapper (full output on failure)
 ```
 
 ---

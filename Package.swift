@@ -2,34 +2,34 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenDXRemastered",
+    name: "OpenQuik",
     platforms: [
         .macOS("14.2")
     ],
     products: [
         .library(
-            name: "OpenDXCore",
-            targets: ["OpenDXCore"]
+            name: "OpenQuikCore",
+            targets: ["OpenQuikCore"]
         ),
         .executable(
-            name: "OpenDXApp",
-            targets: ["OpenDXApp"]
+            name: "OpenQuikApp",
+            targets: ["OpenQuikApp"]
         )
     ],
     targets: [
         .target(
-            name: "OpenDXCore",
-            path: "Sources/OpenDXCore"
+            name: "OpenQuikCore",
+            path: "Sources/OpenQuikCore"
         ),
         .executableTarget(
-            name: "OpenDXApp",
-            dependencies: ["OpenDXCore"],
-            path: "Sources/OpenDXApp"
+            name: "OpenQuikApp",
+            dependencies: ["OpenQuikCore"],
+            path: "Sources/OpenQuikApp"
         ),
         .testTarget(
-            name: "OpenDXCoreTests",
-            dependencies: ["OpenDXCore"],
-            path: "Tests/OpenDXCoreTests"
+            name: "OpenQuikCoreTests",
+            dependencies: ["OpenQuikCore"],
+            path: "Tests/OpenQuikCoreTests"
         )
     ]
 )

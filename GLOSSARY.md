@@ -1,8 +1,22 @@
-# OpenDX Remastered
+# OpenQuik
 
-Native macOS LED strip controller for Robobloq and QuikLight USB lighting controllers, providing static colors, gradients, software effects, music sync, screen sync, and hardware onboard modes.
+Native macOS-only LED strip controller for Robobloq and QuikLight USB lighting controllers, inspired by the open-source OpenDX project and providing static colors, gradients, software effects, music sync, screen sync, and hardware onboard modes.
 
 ## Language
+
+### Product & Hardware
+
+**OpenQuik**:
+This native macOS-only application for controlling Robobloq and QuikLight USB LED strips.
+_Avoid_: OpenDX Remastered, OpenDXRemastered
+
+**OpenDX**:
+The upstream open-source project by `@ayhamo` whose wire protocol, software effects, and original linear math inspired OpenQuik.
+_Avoid_: OpenQuik
+
+**QuikLight**:
+A supported USB LED strip hardware controller line alongside Robobloq controllers.
+_Avoid_: OpenQuik
 
 ### Music Sync
 

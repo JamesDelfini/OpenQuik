@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Centralized bundle metadata (keep aligned with OpenDXCore/Models/AppBranding.swift)
-APP_DISPLAY_NAME="OpenDX Remastered"
-APP_BUNDLE_NAME="OpenDXRemastered"
-BUNDLE_IDENTIFIER="com.jamesdelfini.OpenDXRemastered"
-EXECUTABLE_NAME="OpenDXApp"
-APP_VERSION="1.1.0"
-APP_BUILD="2"
+# Centralized bundle metadata (keep aligned with OpenQuikCore/Models/AppBranding.swift)
+APP_DISPLAY_NAME="OpenQuik"
+APP_BUNDLE_NAME="OpenQuik"
+BUNDLE_IDENTIFIER="com.jamesdelfini.OpenQuik"
+EXECUTABLE_NAME="OpenQuikApp"
+APP_VERSION="2.0.0"
+APP_BUILD="3"
 MIN_MACOS_VERSION="14.2"
 
 CONFIGURATION="release"
@@ -26,11 +26,13 @@ RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 cd "${REPO_ROOT}"
 
 echo "==> Building ${APP_DISPLAY_NAME} (${CONFIGURATION})..."
+WORKTREE_ID="$(basename "${REPO_ROOT}")"
 SWIFT_BUILD_ARGS=(-c "${CONFIGURATION}" --product "${EXECUTABLE_NAME}")
 if [[ "${SWIFT_DISABLE_SANDBOX:-0}" == "1" ]] || ! mkdir -p "${HOME}/Library/org.swift.swiftpm/cache" 2>/dev/null; then
-    export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/clang-cache}"
-    export SWIFT_MODULECACHE_PATH="${SWIFT_MODULECACHE_PATH:-/tmp/swift-cache}"
-    SWIFT_BUILD_ARGS+=(--disable-sandbox)
+    export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-/tmp/openquik-${WORKTREE_ID}-clang}"
+    export SWIFT_MODULECACHE_PATH="${SWIFT_MODULECACHE_PATH:-/tmp/openquik-${WORKTREE_ID}-swift}"
+    export SWIFTPM_MODULECACHE_OVERRIDE="${SWIFTPM_MODULECACHE_OVERRIDE:-${SWIFT_MODULECACHE_PATH}}"
+    SWIFT_BUILD_ARGS+=(--disable-sandbox -Xswiftc -module-cache-path -Xswiftc "${SWIFT_MODULECACHE_PATH}")
 fi
 if [[ -n "${SWIFT_BUILD_EXTRA_FLAGS:-}" ]]; then
     # shellcheck disable=SC2206
